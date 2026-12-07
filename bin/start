@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# Dispatcher inside Ubuntu. Bare Termux calls this through proot-distro.
+set -euo pipefail
+
+GROK=/root/.local/bin/grok
+SERENA=/root/.local/bin/serena
+NODE=/usr/bin/node
+SEQUENTIAL=/usr/local/bin/mcp-server-sequential-thinking
+WAKE_LOCK=/data/data/com.termux/files/usr/bin/termux-wake-lock
+WAKE_UNLOCK=/data/data/com.termux/files/usr/bin/termux-wake-unlock
+OPEN_URL=/data/data/com.termux/files/usr/bin/termux-open-url
+
+STATE=/root/.cursor-phone
+PID_FILE=$STATE/serve.pid
+LOG_FILE=$STATE/serve.log
+SECRET_FILE=$STATE/secret
+URL_FILE=$STATE/url
+BIND_HOST=127.0.0.1
+BIND_PORT=2419
+WEB_DIR=/root/cursor-phone/web
+WEB_PORT=3000
+WEB_PID_FILE=$STATE/web.pid
+WEB_LOG=$STATE/web.log
+
+usage() {
+  cat <<'EOF'
+Команди з голого Termux (вони самі заходять в Ubuntu):
+
+  start cursor              відкрити чат у браузері телефону
+  start cursor tui          чат у цьому терміналі
+  start cursor stop         зупинити сторінку і сервер
+  start cursor status       стан сторінки і сервера
+  start serena              сервер Serena (stdio, термінал зайнятий)
+  start sequential          сервер sequential-thinking (stdio)
+
+Те саме коротше: start-cursor, start-serena, start-sequential.
+Логін лежить в Ubuntu і переживає закриття. Стирає його лише grok logout.
+EOF
+}
+
+ensure_state() {
+  mkdir -p "$STATE"
+  chmod 700 "$STATE"
+}
+
+ensure_secret() {
+  ensure_state
+  if [[ ! -s $SECRET_FILE ]]; then
+    umask 077
+    python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' >"$SECRET_FILE"
+    chmod 600 "$SECRET_FILE"
+  fi
+}
+
+server_pid() {
+  [[ -f $PID_FILE ]] || return 1
+  local pid
+  pid=$(cat "$PID_FILE" 2>/dev/null || true)
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  [[ $pid -gt 1 ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  local args
+  args=$(ps -p "$pid" -o args= 2>/dev/null || true)
+  [[ $args == *grok* && $args == *serve* ]] || return 1
+  echo "$pid"
+}
+
+port_open() {
+  python3 - "$1" "$2" <<'PY'
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+s = socket.socket()
+s.settimeout(0.4)
+try:
+    s.connect((host, port))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+web_pid() {
+  [[ -f $WEB_PID_FILE ]] || return 1
+  local pid
+  pid=$(cat "$WEB_PID_FILE" 2>/dev/null || true)
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  [[ $pid -gt 1 ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  local args
+  args=$(ps -p "$pid" -o args= 2>/dev/null || true)
+  [[ $args == *next* ]] || return 1
+  echo "$pid"
+}
+
+start_web() {
+  local pid=""
+  pid=$(web_pid || true)
+  if [[ -n $pid ]]; then
+    printf 'http://%s:%s\n' "$BIND_HOST" "$WEB_PORT" >"$URL_FILE"
+    return 0
+  fi
+  if [[ ! -f $WEB_DIR/.next/BUILD_ID ]]; then
+    echo "Збираю сторінку..."
+    (cd "$WEB_DIR" && NPM_CONFIG_CACHE=/root/.npm-cache npm run build) || return 1
+  fi
+  ensure_state
+  (
+    cd "$WEB_DIR" || exit 1
+    nohup "$WEB_DIR/node_modules/.bin/next" start --hostname "$BIND_HOST" --port "$WEB_PORT" >>"$WEB_LOG" 2>&1 &
+    echo $! >"$WEB_PID_FILE"
+  )
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if port_open "$BIND_HOST" "$WEB_PORT"; then
+      printf 'http://%s:%s\n' "$BIND_HOST" "$WEB_PORT" >"$URL_FILE"
+      return 0
+    fi
+    sleep 0.3
+  done
+  echo "Сторінка не піднялась. Журнал: $WEB_LOG" >&2
+  return 1
+}
+
+stop_web() {
+  local pid=""
+  pid=$(web_pid || true)
+  if [[ -z $pid ]]; then
+    rm -f "$WEB_PID_FILE"
+    return 0
+  fi
+  kill "$pid" 2>/dev/null || true
+  local i
+  for i in 1 2 3 4 5; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$WEB_PID_FILE"
+}
+
+wake_lock() {
+  [[ -x $WAKE_LOCK ]] || return 0
+  "$WAKE_LOCK" >/dev/null 2>&1 || true
+}
+
+wake_unlock() {
+  [[ -x $WAKE_UNLOCK ]] || return 0
+  "$WAKE_UNLOCK" >/dev/null 2>&1 || true
+}
+
+cmd_status() {
+  local pid=""
+  pid=$(web_pid || true)
+  if [[ -n $pid ]]; then
+    echo "Сторінка працює, pid $pid, http://$BIND_HOST:$WEB_PORT"
+  elif port_open "$BIND_HOST" "$WEB_PORT"; then
+    echo "Порт $WEB_PORT зайнятий, але це не наша сторінка."
+  else
+    echo "Сторінка зупинена."
+  fi
+  pid=$(server_pid || true)
+  if [[ -n $pid ]]; then
+    echo "Сервер працює, pid $pid, $BIND_HOST:$BIND_PORT"
+    return 0
+  fi
+  if port_open "$BIND_HOST" "$BIND_PORT"; then
+    echo "Порт $BIND_PORT зайнятий, але це не наш збережений процес."
+    return 0
+  fi
+  echo "Сервер зупинений."
+  return 0
+}
+
+cmd_stop() {
+  local pid=""
+  pid=$(server_pid || true)
+  if [[ -z $pid ]]; then
+    rm -f "$PID_FILE"
+    stop_web
+    wake_unlock
+    echo "Зупинено."
+    return 0
+  fi
+  kill "$pid" 2>/dev/null || true
+  local i
+  for i in 1 2 3 4 5; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$PID_FILE"
+  stop_web
+  wake_unlock
+  echo "Зупинено."
+}
+
+run_server_foreground() {
+  if server_pid >/dev/null; then
+    echo "Сервер уже працює."
+    cmd_status
+    return 0
+  fi
+  ensure_secret
+  wake_lock
+  export GROK_AGENT_SECRET
+  GROK_AGENT_SECRET=$(cat "$SECRET_FILE")
+  : >>"$LOG_FILE"
+  exec >>"$LOG_FILE" 2>&1
+  echo "$$" >"$PID_FILE"
+  echo "---- $(date -Is) serve ----"
+  exec "$GROK" agent --no-leader serve --bind "$BIND_HOST:$BIND_PORT"
+}
+
+cmd_server() {
+  local mode=${1:-}
+  if [[ $mode == "--foreground" ]]; then
+    run_server_foreground
+    return
+  fi
+  if server_pid >/dev/null; then
+    echo "Сервер уже працює."
+    cmd_status
+    return 0
+  fi
+  ensure_state
+  wake_lock
+  nohup "$0" cursor server --foreground >>"$LOG_FILE" 2>&1 &
+  echo "Сервер запускається. Журнал: $LOG_FILE"
+}
+
+run_web_foreground() {
+  ensure_state
+  if [[ ! -f $WEB_DIR/.next/BUILD_ID ]]; then
+    echo "Збираю сторінку..."
+    (cd "$WEB_DIR" && NPM_CONFIG_CACHE=/root/.npm-cache npm run build) || exit 1
+  fi
+  printf 'http://%s:%s\n' "$BIND_HOST" "$WEB_PORT" >"$URL_FILE"
+  cd "$WEB_DIR"
+  exec >>"$WEB_LOG" 2>&1
+  echo "---- $(date -Is) web ----"
+  echo $$ >"$WEB_PID_FILE"
+  exec "$WEB_DIR/node_modules/.bin/next" start --hostname "$BIND_HOST" --port "$WEB_PORT"
+}
+
+open_page() {
+  start_web || return 1
+  local url
+  url=$(head -n 1 "$URL_FILE")
+  if [[ -x $OPEN_URL ]]; then
+    "$OPEN_URL" "$url" || true
+  fi
+  echo "Сторінка: $url"
+}
+
+cmd_cursor() {
+  local sub=${1:-open}
+  case $sub in
+    open | "")
+      open_page
+      ;;
+    tui)
+      exec "$GROK" -c
+      ;;
+    web)
+      run_web_foreground
+      ;;
+    server)
+      shift
+      cmd_server "${1:-}"
+      ;;
+    stop)
+      cmd_stop
+      ;;
+    status)
+      cmd_status
+      ;;
+    *)
+      echo "Невідома команда: start cursor $sub" >&2
+      usage >&2
+      return 1
+      ;;
+  esac
+}
+
+cmd_serena() {
+  exec "$SERENA" start-mcp-server --context=grok --project-from-cwd "$@"
+}
+
+cmd_sequential() {
+  exec "$NODE" "$SEQUENTIAL" "$@"
+}
+
+main() {
+  local cmd=${1:-help}
+  if [[ $# -gt 0 ]]; then
+    shift
+  fi
+  case $cmd in
+    help | -h | --help)
+      usage
+      ;;
+    cursor)
+      cmd_cursor "$@"
+      ;;
+    serena)
+      cmd_serena "$@"
+      ;;
+    sequential)
+      cmd_sequential "$@"
+      ;;
+    *)
+      echo "Невідома команда: start $cmd" >&2
+      usage >&2
+      return 1
+      ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,95 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Entry point for a bare Termux prompt. Inside Ubuntu this file detects
+# proot and hands off to the Ubuntu dispatcher, so it never nests proot.
+set -euo pipefail
+
+PREFIX=/data/data/com.termux/files/usr
+INNER=/root/.local/bin/start
+PD=$PREFIX/bin/proot-distro
+
+if grep -q PRoot /proc/version 2>/dev/null; then
+  exec "$INNER" "$@"
+fi
+
+cmd=${1:-help}
+sub=${2:-}
+
+login() {
+  "$PD" login ubuntu -w /root -- "$INNER" "$@"
+}
+
+port_open() {
+  "$PREFIX/bin/python3" - "$1" "$2" <<'PY'
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+s = socket.socket()
+s.settimeout(0.4)
+try:
+    s.connect((host, port))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+open_window() {
+  local url=$1
+  # Chrome's chromeless webapp activity is not exported, so Android only
+  # allows that window from an installed home-screen shortcut. This opens
+  # the normal Chrome tab; the page manifest asks for standalone once installed.
+  "$PREFIX/bin/termux-open-url" "$url" || true
+}
+
+case $cmd in
+  cursor)
+    case $sub in
+      server)
+        "$PREFIX/bin/termux-wake-lock" >/dev/null 2>&1 || true
+        exec "$PD" login ubuntu --detach -w /root -- "$INNER" cursor server --foreground
+        ;;
+      stop)
+        set +e
+        login cursor stop
+        status=$?
+        "$PREFIX/bin/termux-wake-unlock" >/dev/null 2>&1 || true
+        exit $status
+        ;;
+      tui | status)
+        "$PREFIX/bin/termux-wake-lock" >/dev/null 2>&1 || true
+        set +e
+        login "$@"
+        status=$?
+        set -e
+        "$PREFIX/bin/termux-wake-unlock" >/dev/null 2>&1 || true
+        exit $status
+        ;;
+      open | "")
+        "$PREFIX/bin/termux-wake-lock" >/dev/null 2>&1 || true
+        if ! port_open 127.0.0.1 3000; then
+          "$PD" login ubuntu --detach -w /root -- "$INNER" cursor web
+          ready=0
+          for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+            if port_open 127.0.0.1 3000; then
+              ready=1
+              break
+            fi
+            sleep 0.4
+          done
+          if [[ $ready -ne 1 ]]; then
+            echo "Сторінка не піднялась. Журнал: /root/.cursor-phone/web.log" >&2
+            exit 1
+          fi
+        fi
+        open_window "http://127.0.0.1:3000"
+        echo "Сторінка: http://127.0.0.1:3000"
+        ;;
+      *)
+        exec "$PD" login ubuntu -w /root -- "$INNER" "$@"
+        ;;
+    esac
+    ;;
+  *)
+    exec "$PD" login ubuntu -w /root -- "$INNER" "$@"
+    ;;
+esac
