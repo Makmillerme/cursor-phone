@@ -1,8 +1,16 @@
 import { readdir, readFile, rm, writeFile, mkdir } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 import type { TranscriptMessage } from "@/lib/chat-record";
 import { readHostMessages } from "@/lib/host-transcript";
+import {
+  cursorHome,
+  phoneThreadsFile,
+  phoneTombstoneFile,
+  phoneThreadListCacheFile,
+  requireWorkspace,
+} from "@/lib/runtime-config";
 import { readMessages, removeMessages } from "@/lib/transcript";
 
 export type Thread = {
@@ -13,11 +21,30 @@ export type Thread = {
   messages: TranscriptMessage[];
 };
 
-const HISTORY = "/root/.grok/sessions/%2Froot/prompt_history.jsonl";
-const STORE = "/root/.cursor-phone/threads.json";
-const HOST = "/root/.grok/agent-host/sessions";
-const TOMBSTONE = "/root/.cursor-phone/deleted-threads.json";
-const ACTIVE = "/root/.grok/active_sessions.json";
+function encodeCwdKey(cwd: string) {
+  return encodeURIComponent(cwd.replaceAll("\\", "/"));
+}
+
+function historyFile() {
+  return path.join(
+    os.homedir(),
+    ".grok",
+    "sessions",
+    encodeCwdKey(requireWorkspace()),
+    "prompt_history.jsonl",
+  );
+}
+
+function storeFile() {
+  return phoneThreadsFile();
+}
+
+function tombstoneFile() {
+  return phoneTombstoneFile();
+}
+
+const HOST = path.join(cursorHome(), "chats");
+const ACTIVE = path.join(cursorHome(), "active_sessions.json");
 
 function titleFrom(prompt: string) {
   const line = prompt.replace(/\s+/g, " ").trim();
@@ -27,7 +54,7 @@ function titleFrom(prompt: string) {
 
 async function readPhoneThreads(): Promise<Thread[]> {
   try {
-    const raw = await readFile(STORE, "utf8");
+    const raw = await readFile(storeFile(), "utf8");
     const parsed = JSON.parse(raw) as Thread[];
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -38,7 +65,7 @@ async function readPhoneThreads(): Promise<Thread[]> {
 async function readHistory(): Promise<Thread[]> {
   let raw = "";
   try {
-    raw = await readFile(HISTORY, "utf8");
+    raw = await readFile(historyFile(), "utf8");
   } catch {
     return [];
   }
@@ -74,42 +101,61 @@ async function readHostThreads(): Promise<Thread[]> {
   } catch {
     return [];
   }
+  let root = "";
+  try {
+    root = requireWorkspace();
+  } catch {
+    return [];
+  }
+  const norm = (value: string) => value.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+  const rootKey = norm(root);
+  const ids = names.filter((id) => /^[0-9a-f-]{36}$/i.test(id));
   const threads: Thread[] = [];
-  for (const id of names) {
-    if (!/^[0-9a-f-]{36}$/i.test(id)) continue;
-    try {
-      const meta = JSON.parse(await readFile(path.join(HOST, id, "meta.json"), "utf8")) as {
-        title?: string;
-        updatedAtMs?: number;
-        createdAtMs?: number;
-        isArchived?: boolean;
-      };
-      if (meta.isArchived) continue;
-      const stamp = meta.updatedAtMs || meta.createdAtMs || 0;
-      threads.push({
-        id,
-        title: meta.title?.trim() || "Новий тред",
-        updatedAt: stamp ? new Date(stamp).toISOString() : "",
-        prompts: [],
-        messages: [],
-      });
-    } catch {
-      continue;
-    }
+  const chunk = 64;
+  for (let i = 0; i < ids.length; i += chunk) {
+    const part = await Promise.all(
+      ids.slice(i, i + chunk).map(async (id) => {
+        try {
+          const meta = JSON.parse(await readFile(path.join(HOST, id, "meta.json"), "utf8")) as {
+            title?: string;
+            updatedAtMs?: number;
+            createdAtMs?: number;
+            isArchived?: boolean;
+            cwd?: string;
+            workspacePath?: string;
+            workspace?: string;
+          };
+          if (meta.isArchived) return null;
+          const owner = meta.cwd || meta.workspacePath || meta.workspace;
+          if (!owner || norm(owner) !== rootKey) return null;
+          const stamp = meta.updatedAtMs || meta.createdAtMs || 0;
+          return {
+            id,
+            title: meta.title?.trim() || "Новий тред",
+            updatedAt: stamp ? new Date(stamp).toISOString() : "",
+            prompts: [] as string[],
+            messages: [] as Thread["messages"],
+          } satisfies Thread;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    for (const item of part) if (item) threads.push(item);
   }
   return threads;
 }
 
 async function readDeleted(): Promise<string[]> {
   try {
-    const parsed = JSON.parse(await readFile(TOMBSTONE, "utf8")) as string[];
+    const parsed = JSON.parse(await readFile(tombstoneFile(), "utf8")) as string[];
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
   }
 }
 
-export async function listThreads(): Promise<Thread[]> {
+async function listThreadSummaries(): Promise<Thread[]> {
   const [phone, history, host, deleted] = await Promise.all([
     readPhoneThreads(),
     readHistory(),
@@ -146,8 +192,130 @@ export async function listThreads(): Promise<Thread[]> {
     });
   }
 
-  const listed = [...merged.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1)).slice(0, 80);
-  return Promise.all(listed.map(attachMessages));
+  return [...merged.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1)).slice(0, 80);
+}
+
+type ThreadListCache = {
+  key: string;
+  at: number;
+  hasValue: boolean;
+  value: Thread[];
+  inflight: Promise<Thread[]> | null;
+  generation: number;
+};
+
+const threadListGlobal = globalThis as unknown as { cursorPhoneThreadList?: ThreadListCache };
+
+function threadListCache(): ThreadListCache {
+  if (!threadListGlobal.cursorPhoneThreadList) {
+    threadListGlobal.cursorPhoneThreadList = {
+      key: "",
+      at: 0,
+      hasValue: false,
+      value: [],
+      inflight: null,
+      generation: 0,
+    };
+  }
+  const slot = threadListGlobal.cursorPhoneThreadList;
+  if (typeof slot.generation !== "number") slot.generation = 0;
+  return slot;
+}
+
+async function readThreadListSnapshot(key: string): Promise<Thread[] | null> {
+  try {
+    const parsed = JSON.parse(await readFile(phoneThreadListCacheFile(), "utf8")) as {
+      key?: string;
+      threads?: Thread[];
+    };
+    if (parsed.key !== key || !Array.isArray(parsed.threads)) return null;
+    return parsed.threads.map((thread) => ({ ...thread, messages: [] }));
+  } catch {
+    return null;
+  }
+}
+
+function writeThreadListSnapshot(key: string, threads: Thread[]) {
+  const payload = JSON.stringify({
+    key,
+    at: Date.now(),
+    threads: threads.map((thread) => ({ ...thread, messages: [] })),
+  });
+  void mkdir(path.dirname(phoneThreadListCacheFile()), { recursive: true })
+    .then(() => writeFile(phoneThreadListCacheFile(), payload))
+    .catch(() => undefined);
+}
+
+function refreshThreadList(slot: ThreadListCache, key: string) {
+  if (slot.inflight) return;
+  const generation = slot.generation;
+  const pending = listThreadSummaries()
+    .then((value) => {
+      if (threadListCache().key !== key || slot.generation !== generation) return value;
+      slot.key = key;
+      slot.at = Date.now();
+      slot.value = value;
+      slot.hasValue = true;
+      writeThreadListSnapshot(key, value);
+      return value;
+    })
+    .finally(() => {
+      if (slot.inflight === pending) slot.inflight = null;
+    });
+  slot.inflight = pending;
+}
+
+export async function listThreads(): Promise<Thread[]> {
+  const key = requireWorkspace();
+  const slot = threadListCache();
+  if (slot.key !== key) {
+    slot.key = key;
+    slot.at = 0;
+    slot.hasValue = false;
+    slot.value = [];
+    slot.inflight = null;
+    const snap = await readThreadListSnapshot(key);
+    if (snap) {
+      const deleted = new Set(await readDeleted());
+      slot.value = snap.filter((thread) => !deleted.has(thread.id));
+      slot.at = 1;
+      slot.hasValue = true;
+    }
+  }
+  if (slot.hasValue) {
+    if (Date.now() - slot.at > 4_000) refreshThreadList(slot, key);
+    if (slot.value.length === 0 && slot.inflight) return slot.inflight;
+    return slot.value;
+  }
+  if (slot.inflight) return slot.inflight;
+  refreshThreadList(slot, key);
+  if (!slot.inflight) return [];
+  return slot.inflight;
+}
+
+export function invalidateThreadList(removedId?: string) {
+  const slot = threadListCache();
+  slot.generation += 1;
+  slot.at = 0;
+  slot.inflight = null;
+  if (removedId) {
+    slot.value = slot.value.filter((thread) => thread.id !== removedId);
+    slot.hasValue = true;
+    if (slot.key) writeThreadListSnapshot(slot.key, slot.value);
+    return;
+  }
+  slot.hasValue = false;
+}
+
+export async function getThread(id: string): Promise<Thread | null> {
+  const cached = threadListCache();
+  let thread = cached.value.find((item) => item.id === id);
+  if (!thread) {
+    const listed = await listThreads();
+    thread = listed.find((item) => item.id === id);
+  }
+  if (!thread) return null;
+  return attachMessages(thread);
 }
 
 async function attachMessages(thread: Thread): Promise<Thread> {
@@ -187,13 +355,15 @@ export async function rememberThread(id: string, prompt: string) {
       messages: [],
     });
   }
-  await mkdir(path.dirname(STORE), { recursive: true });
-  await writeFile(STORE, JSON.stringify(threads.slice(0, 80), null, 2));
+  const store = storeFile();
+  await mkdir(path.dirname(store), { recursive: true });
+  await writeFile(store, JSON.stringify(threads.slice(0, 80), null, 2));
+  invalidateThreadList();
 }
 
 export async function promptsFor(id: string) {
-  const threads = await listThreads();
-  return threads.find((thread) => thread.id === id)?.prompts ?? [];
+  const thread = await getThread(id);
+  return thread?.prompts ?? [];
 }
 
 async function openInTui(id: string) {
@@ -210,12 +380,15 @@ export async function deleteThread(id: string) {
   if (await openInTui(id)) {
     throw new Error("Цей тред зараз відкритий у TUI. Закрий його там, тоді видалиш.");
   }
-  await rm(path.join(HOST, id), { recursive: true, force: true });
-  await removeMessages(id);
   const deleted = await readDeleted();
   if (!deleted.includes(id)) deleted.push(id);
-  await mkdir(path.dirname(TOMBSTONE), { recursive: true });
-  await writeFile(TOMBSTONE, JSON.stringify(deleted.slice(-200), null, 2));
+  const tombstone = tombstoneFile();
+  await mkdir(path.dirname(tombstone), { recursive: true });
+  await writeFile(tombstone, JSON.stringify(deleted.slice(-200), null, 2));
   const phone = (await readPhoneThreads()).filter((thread) => thread.id !== id);
-  await writeFile(STORE, JSON.stringify(phone, null, 2));
+  await mkdir(path.dirname(storeFile()), { recursive: true });
+  await writeFile(storeFile(), JSON.stringify(phone, null, 2));
+  invalidateThreadList(id);
+  await rm(path.join(HOST, id), { recursive: true, force: true });
+  await removeMessages(id);
 }

@@ -120,12 +120,19 @@
 @layer base {
   * {
     @apply border-border outline-ring/50;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  *::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
   }
   body {
     @apply bg-background text-foreground;
   }
   html {
-    @apply font-sans;
+    @apply bg-background font-sans;
   }
 }
 
@@ -137,6 +144,7 @@
   height: 100%;
   transform: translateX(-50%);
   overflow: hidden;
+  isolation: isolate;
 }
 
 .composer textarea {
@@ -152,6 +160,43 @@
   height: 0;
 }
 
+[data-terminal] {
+  overscroll-behavior: none;
+}
+
+[data-terminal] .xterm,
+[data-terminal] .xterm-viewport,
+[data-terminal] .xterm-scrollable-element {
+  overscroll-behavior: none;
+  touch-action: pan-y;
+}
+
+.xterm {
+  overflow: hidden;
+}
+
+.xterm .xterm-viewport {
+  overflow-y: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.xterm .xterm-viewport::-webkit-scrollbar,
+.xterm .xterm-scrollable-element::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.xterm .xterm-scrollable-element > .scrollbar,
+.xterm .xterm-scrollable-element > .scrollbar .slider {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
 .xterm .xterm-helper-textarea {
   position: fixed !important;
   top: 0 !important;
@@ -159,4 +204,29 @@
   width: 1px !important;
   height: 1px !important;
   opacity: 0;
+  pointer-events: none;
+}
+
+[data-editor] {
+  background: #1e1e1e;
+}
+
+[data-editor] .cm-theme,
+[data-editor] .cm-editor {
+  height: 100%;
+}
+
+[data-editor] .cm-editor {
+  background: #1e1e1e;
+  font-size: 13px;
+}
+
+[data-editor] .cm-scroller {
+  font-family: var(--font-jetbrains), ui-monospace, monospace;
+  overflow: auto;
+}
+
+[data-editor] .cm-gutters {
+  background: transparent;
+  border: none;
 }

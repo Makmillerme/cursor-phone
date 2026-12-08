@@ -1,4 +1,4 @@
-import { acquire, createThread } from "@/lib/grok-session";
+import { acquire, createThread, warmHost } from "@/lib/agent-session";
 import { promptsFor } from "@/lib/threads";
 
 export async function POST(request: Request) {
@@ -10,6 +10,10 @@ export async function POST(request: Request) {
   }
 
   try {
+    if (body.mode === "warm") {
+      void warmHost();
+      return Response.json({ ok: true });
+    }
     if (body.mode === "new") {
       const id = await createThread();
       return Response.json({ id, prompts: [] });

@@ -1,12 +1,14 @@
 import { readFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 import type { ChatModelInfo } from "@/lib/model-catalog-types";
+import { groupModelCatalog, type GroupedCatalog } from "@/lib/model-variant";
 
 export type { ChatModelInfo };
 
-const CACHE = "/root/.grok/agent-host/models_cache.json";
-
-const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
+const CACHE = path.join(os.homedir(), ".cursor", "models_cache.json");
+const CATALOG_MEM_MS = 60_000;
 
 type Variant = {
   parameterValues?: { id?: string; value?: string }[];
@@ -19,14 +21,10 @@ type RawModel = {
   variants?: Variant[];
 };
 
-export type Catalog = {
-  model: string;
-  effort: string;
-  fast: string;
-  models: ChatModelInfo[];
-  efforts: Record<string, { value: string; name: string }[]>;
-  fastModels: string[];
-};
+export type Catalog = GroupedCatalog;
+
+let catalogHold: { at: number; value: Catalog } | null = null;
+let catalogInflight: Promise<Catalog> | null = null;
 
 function tokens(value: string) {
   const match = /^(\d+)([km])?$/i.exec(value.trim());
@@ -46,19 +44,37 @@ function paramsOf(variant: Variant) {
   return params;
 }
 
-function preferred(values: string[]) {
-  for (const effort of ["high", "medium", "xhigh", "low", "max"]) {
-    if (values.includes(effort)) return effort;
+async function listFromCli(): Promise<Catalog> {
+  const { runAgent } = await import("@/lib/agent-cli");
+  const result = await runAgent(["--list-models"], { timeoutMs: 40_000 });
+  const text = `${result.stdout}`.replace(/\x1b\[[0-9;]*m/g, "");
+  const models: ChatModelInfo[] = [];
+  const seen = new Set<string>();
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\s*([A-Za-z0-9][A-Za-z0-9._:-]*)\s+-\s+(.+?)\s*(\(.*\))?\s*$/.exec(line);
+    if (!match) continue;
+    const id = match[1];
+    if (seen.has(id)) continue;
+    seen.add(id);
+    models.push({ id, name: match[2].trim(), context: null });
   }
-  return values[0] ?? "";
+  if (models.length === 0) {
+    throw new Error(result.stderr.trim() || "Cursor не повернув список моделей (потрібен вхід)");
+  }
+  return groupModelCatalog(models, models.find((item) => item.id === "auto")?.id ?? models[0].id);
 }
 
-export async function readCatalog(): Promise<Catalog> {
-  const parsed = JSON.parse(await readFile(CACHE, "utf8")) as { models?: Record<string, RawModel> };
+async function readCatalogUncached(): Promise<Catalog> {
+  let raw: string;
+  try {
+    raw = await readFile(CACHE, "utf8");
+  } catch {
+    return listFromCli();
+  }
+  const parsed = JSON.parse(raw) as { models?: Record<string, RawModel> };
   const rows = Object.values(parsed.models ?? {});
+  if (rows.length === 0) return listFromCli();
   const models: ChatModelInfo[] = [];
-  const efforts: Catalog["efforts"] = {};
-  const fastModels: string[] = [];
   let fallback = "";
   let preferredModel = "";
 
@@ -67,29 +83,25 @@ export async function readCatalog(): Promise<Catalog> {
     const name = row.clientDisplayName?.trim() || id;
     if (!id || !name) continue;
     const variants = (row.variants ?? []).map(paramsOf);
-    const effortValues = [
-      ...new Set(variants.map((item) => item.reasoning_effort).filter((item): item is string => Boolean(item))),
-    ].sort((a, b) => {
-      const left = EFFORT_ORDER.indexOf(a);
-      const right = EFFORT_ORDER.indexOf(b);
-      return (left === -1 ? 99 : left) - (right === -1 ? 99 : right);
-    });
-    efforts[id] = effortValues.map((value) => ({ value, name: value }));
-    if (variants.some((item) => item.fast === "true")) fastModels.push(id);
     const contextValue = variants.find((item) => item.context)?.context ?? "";
     models.push({ id, name, context: tokens(contextValue) });
     if (!fallback) fallback = id;
     if (row.defaultOn && id !== "default" && !preferredModel) preferredModel = id;
-    if (id === "grok-4.7") preferredModel = id;
   }
 
-  const model = preferredModel || fallback;
-  return {
-    model,
-    effort: preferred(efforts[model]?.map((item) => item.value) ?? []),
-    fast: "false",
-    models,
-    efforts,
-    fastModels,
-  };
+  return groupModelCatalog(models, preferredModel || fallback);
+}
+
+export async function readCatalog(): Promise<Catalog> {
+  if (catalogHold && Date.now() - catalogHold.at < CATALOG_MEM_MS) return catalogHold.value;
+  if (catalogInflight) return catalogInflight;
+  catalogInflight = readCatalogUncached()
+    .then((value) => {
+      catalogHold = { at: Date.now(), value };
+      return value;
+    })
+    .finally(() => {
+      catalogInflight = null;
+    });
+  return catalogInflight;
 }

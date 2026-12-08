@@ -1,9 +1,12 @@
-# Phone browser, models, terminal (2026-12-07)
+# Phone browser notes
 
-Models load from `/root/.grok/agent-host/models_cache.json` through `GET /api/catalog` when the chat mounts. Opening the model sheet does not call `POST /api/session`. Default is grok-4.7, effort high. Effort and Fast follow the selected model's variants.
+## Next.js 404 inside iframe
+Heavy SPAs (Pinterest etc.) set `location` / `assign` to rooted paths like `/ideas/...`. Resolved against `localhost:3000` → Next 404 page (N badge).
 
-Browser search and addresses render inside the tab via `GET /api/frame/[token]`. The iframe never points at the outside site, so Chrome is not opened. Queries go to `https://html.duckduckgo.com/html/`. Links and forms are rewritten back through the same route. A live check returned the DuckDuckGo results title for "cursor editor".
+Fix (2026-12-07): `clientBootstrap` in `frame-path.ts` patches `location.href|assign|replace`, proxies iframe src, capture-phase link clicks, form actions. Parent iframe onLoad recovers if document left `/api/frame/`.
 
-The terminal uses font size 15 and line height 1.45, and refits after `document.fonts.ready`, so glyphs are not clipped by a cell that was measured before JetBrains Mono loaded.
+## Request flood
+`isBlockedProxyHost` blocks ads/analytics through proxy.
 
-The page was rebuilt and next-server restarted (pid 17060) on http://127.0.0.1:3000.
+## Limits
+Proxy still cannot run every site (bot walls, strict CSP, broken SPAs). Full Chromium/WebView is the long-term fix.

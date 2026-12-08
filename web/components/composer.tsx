@@ -1,8 +1,9 @@
 "use client";
 
-import { ChevronDownIcon, ImagePlusIcon, XIcon } from "lucide-react";
+import { ChevronDownIcon, FileIcon, PaperclipIcon, SquareIcon, XIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
+import { useI18n } from "@/components/i18n-provider";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,12 +18,18 @@ import { Textarea } from "@/components/ui/textarea";
 
 const MAX_HEIGHT = 128;
 
-const EFFORT_LABEL: Record<string, string> = {
-  low: "Низький",
-  medium: "Середній",
-  high: "Високий",
-  xhigh: "Дуже високий",
-};
+function effortLabel(
+  value: string,
+  t: ReturnType<typeof useI18n>["t"],
+) {
+  if (value === "none") return t("composer.effortNone");
+  if (value === "low") return t("composer.effortLow");
+  if (value === "medium") return t("composer.effortMedium");
+  if (value === "high") return t("composer.effortHigh");
+  if (value === "xhigh") return t("composer.effortXhigh");
+  if (value === "max") return t("composer.effortMax");
+  return value;
+}
 
 export type ComposerPhoto = {
   id: string;
@@ -57,11 +64,11 @@ export type ComposerCommand = {
   source?: string;
 };
 
-function sourceLabel(source: string) {
+function sourceLabel(source: string, t: ReturnType<typeof useI18n>["t"]) {
   if (source === "cursor") return "Cursor";
   if (source === "grok") return "Grok";
-  if (source === "builtin") return "команда";
-  if (source === "session") return "сесія";
+  if (source === "builtin") return t("composer.sourceBuiltin");
+  if (source === "session") return t("composer.sourceSession");
   return source;
 }
 
@@ -82,6 +89,7 @@ type ComposerProps = {
   values: Record<string, string>;
   onChange: (value: string) => void;
   onSubmit: () => void;
+  onStop?: () => void;
   onAttach: (files: FileList) => void;
   onRemove: (id: string) => void;
   onMode: (id: string) => void;
@@ -125,6 +133,7 @@ export function Composer({
   values,
   onChange,
   onSubmit,
+  onStop,
   onAttach,
   onRemove,
   onMode,
@@ -132,20 +141,30 @@ export function Composer({
   onCommand,
   spellCheck = true,
 }: ComposerProps) {
+  const { t } = useI18n();
   const fieldRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [modeOpen, setModeOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
+  const [effortOpen, setEffortOpen] = useState(false);
   const mode = modes.find((item) => item.id === modeId);
   const modelOption = configs.find((item) => item.id === "model");
   const effortOption = configs.find((item) => item.id === "reasoning_effort");
   const fastOption = configs.find((item) => item.id === "fast");
-  const modelValue = values.model ?? modelOption?.options[0]?.value ?? "";
+  const modelChoices = (modelOption?.options ?? []).filter((item) => {
+    if (item.value === "auto" || item.value === "default") return true;
+    if (models.length === 0) return true;
+    return models.some((model) => model.id === item.value);
+  });
+  const modelValue =
+    (values.model && modelChoices.some((item) => item.value === values.model)
+      ? values.model
+      : modelChoices[0]?.value) ?? "";
   const effortValue = values.reasoning_effort ?? effortOption?.options[0]?.value ?? "";
   const modelInfo = models.find((item) => item.id === modelValue);
-  const modelName = choiceName(modelOption?.options, modelValue) || "Модель";
-  const effortName = EFFORT_LABEL[effortValue] || choiceName(effortOption?.options, effortValue);
-  const modelLabel = effortName ? `${modelName} ${effortName}` : modelName;
+  const modelName = choiceName(modelChoices, modelValue) || t("composer.model");
+  const effortName = effortLabel(effortValue, t) || choiceName(effortOption?.options, effortValue);
+  const modelLabel = modelName;
   const slash = value.startsWith("/") && !value.includes(" ") && !value.includes("\n");
   const token = value.match(/^\/([A-Za-z0-9_.:-]{1,64})(?=$|[\s\n])/)?.[1] ?? "";
   const query = (slash ? value.slice(1) : token).toLowerCase();
@@ -215,12 +234,12 @@ export function Composer({
                     </span>
                   ) : null}
                 </span>
-                <Badge variant="outline">{sourceLabel(item.source || "session")}</Badge>
+                <Badge variant="outline">{sourceLabel(item.source || "session", t)}</Badge>
               </Button>
             ))
           ) : (
             <p className="px-2 text-xs text-muted-foreground">
-              {commands.length === 0 ? "Команди завантажуються" : "Немає такої команди"}
+              {commands.length === 0 ? t("composer.commandsLoading") : t("composer.noCommand")}
             </p>
           )}
         </div>
@@ -229,10 +248,17 @@ export function Composer({
         <div className="flex max-w-full gap-2 overflow-x-auto">
           {photos.map((photo) => (
             <div key={photo.id} className="flex shrink-0 items-center gap-1 rounded-lg border p-1">
-              <img src={photo.src} alt={photo.name} className="h-12 w-12 rounded-md object-cover" />
+              {photo.src ? (
+                <img src={photo.src} alt={photo.name} className="h-12 w-12 rounded-md object-cover" />
+              ) : (
+                <Badge variant="secondary" className="max-w-40 gap-1">
+                  <FileIcon />
+                  <span className="truncate">{photo.name}</span>
+                </Badge>
+              )}
               <Button type="button" variant="ghost" size="icon-xs" onClick={() => onRemove(photo.id)}>
                 <XIcon />
-                <span className="sr-only">Прибрати фото</span>
+                <span className="sr-only">{t("composer.removePhoto")}</span>
               </Button>
             </div>
           ))}
@@ -241,7 +267,7 @@ export function Composer({
       {recognized ? (
         <Badge variant="secondary" className="max-w-full">
           <span className="truncate">/{recognized.name}</span>
-          <span className="text-muted-foreground">{sourceLabel(recognized.source || "session")}</span>
+          <span className="text-muted-foreground">{sourceLabel(recognized.source || "session", t)}</span>
           <Button
             type="button"
             variant="ghost"
@@ -254,7 +280,7 @@ export function Composer({
             }}
           >
             <XIcon />
-            <span className="sr-only">Прибрати команду</span>
+            <span className="sr-only">{t("composer.removeCommand")}</span>
           </Button>
         </Badge>
       ) : null}
@@ -263,7 +289,7 @@ export function Composer({
         value={value}
         enterKeyHint="enter"
         onChange={(event) => onChange(event.target.value)}
-        placeholder={recognized?.hint || (recognized ? "Аргумент команди" : placeholder)}
+        placeholder={recognized?.hint || (recognized ? t("composer.commandArg") : placeholder)}
         rows={1}
         spellCheck={spellCheck}
         autoCapitalize={spellCheck ? undefined : "none"}
@@ -277,13 +303,13 @@ export function Composer({
         >
           <SheetTrigger asChild>
             <Button type="button" variant="outline" className="h-11 shrink-0">
-              {mode?.label ?? "Агент"}
+              {mode?.label ?? t("mode.agent")}
               <ChevronDownIcon />
             </Button>
           </SheetTrigger>
           <SheetContent side="bottom" className="max-h-[70dvh] gap-3 overflow-y-auto px-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
             <SheetHeader>
-              <SheetTitle>Режим</SheetTitle>
+              <SheetTitle>{t("mode.title")}</SheetTitle>
             </SheetHeader>
             <div className="flex flex-col gap-1">
               {modes.map((item) => (
@@ -315,11 +341,11 @@ export function Composer({
           </SheetTrigger>
           <SheetContent side="bottom" className="max-h-[70dvh] gap-3 overflow-y-auto px-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
             <SheetHeader>
-              <SheetTitle>Модель</SheetTitle>
+              <SheetTitle>{t("composer.model")}</SheetTitle>
             </SheetHeader>
             {fastOption ? (
               <div className="flex h-11 items-center gap-3">
-                <span className="flex-1">Швидко</span>
+                <span className="flex-1">{t("composer.fast")}</span>
                 <Switch
                   checked={values.fast === "true"}
                   onCheckedChange={(checked) => onConfig("fast", checked ? "true" : "false")}
@@ -328,30 +354,14 @@ export function Composer({
             ) : null}
             {modelInfo?.context ? (
               <div className="flex h-11 items-center gap-3 text-muted-foreground">
-                <span className="flex-1">Контекст</span>
+                <span className="flex-1">{t("composer.context")}</span>
                 <span>{contextText(modelInfo.context)}</span>
               </div>
             ) : null}
-            {effortOption ? (
+            {modelChoices.length > 0 ? (
               <div className="flex flex-col gap-1">
-                <p className="px-2 text-xs text-muted-foreground">Зусилля</p>
-                {effortOption.options.map((item) => (
-                  <Button
-                    key={item.value}
-                    type="button"
-                    variant={item.value === effortValue ? "secondary" : "ghost"}
-                    className="h-11 justify-start"
-                    onClick={() => onConfig("reasoning_effort", item.value)}
-                  >
-                    {EFFORT_LABEL[item.value] || item.name}
-                  </Button>
-                ))}
-              </div>
-            ) : null}
-            {modelOption ? (
-              <div className="flex flex-col gap-1">
-                <p className="px-2 text-xs text-muted-foreground">Модель</p>
-                {modelOption.options.map((item) => (
+                <p className="px-2 text-xs text-muted-foreground">{t("composer.model")}</p>
+                {modelChoices.map((item) => (
                   <Button
                     key={item.value}
                     type="button"
@@ -369,6 +379,37 @@ export function Composer({
             ) : null}
           </SheetContent>
         </Sheet>
+        {effortOption && effortOption.options.length > 0 ? (
+          <Sheet open={effortOpen} onOpenChange={setEffortOpen}>
+            <SheetTrigger asChild>
+              <Button type="button" variant="outline" className="h-11 shrink-0 px-2">
+                <span className="max-w-28 truncate">{effortName || t("composer.effort")}</span>
+                <ChevronDownIcon />
+              </Button>
+            </SheetTrigger>
+            <SheetContent side="bottom" className="max-h-[70dvh] gap-3 overflow-y-auto px-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+              <SheetHeader>
+                <SheetTitle>{t("composer.effort")}</SheetTitle>
+              </SheetHeader>
+              <div className="flex flex-col gap-1">
+                {effortOption.options.map((item) => (
+                  <Button
+                    key={item.value}
+                    type="button"
+                    variant={item.value === effortValue ? "secondary" : "ghost"}
+                    className="h-11 justify-start"
+                    onClick={() => {
+                      onConfig("reasoning_effort", item.value);
+                      setEffortOpen(false);
+                    }}
+                  >
+                    {effortLabel(item.value, t) || item.name}
+                  </Button>
+                ))}
+              </div>
+            </SheetContent>
+          </Sheet>
+        ) : null}
         <Button
           type="button"
           variant="outline"
@@ -377,13 +418,12 @@ export function Composer({
           disabled={busy}
           onClick={() => fileRef.current?.click()}
         >
-          <ImagePlusIcon />
-          <span className="sr-only">Додати фото</span>
+          <PaperclipIcon />
+          <span className="sr-only">{t("composer.addPhoto")}</span>
         </Button>
         <input
           ref={fileRef}
           type="file"
-          accept="image/*"
           multiple
           className="hidden"
           onChange={(event) => {
@@ -392,10 +432,17 @@ export function Composer({
             event.target.value = "";
           }}
         />
-        <Button type="submit" data-send="true" size="icon" className="size-11 shrink-0" disabled={busy || !canSend}>
-          {icon}
-          <span className="sr-only">{label}</span>
-        </Button>
+        {busy ? (
+          <Button type="button" size="icon" className="size-11 shrink-0" onClick={onStop}>
+            <SquareIcon className="size-4" />
+            <span className="sr-only">{t("chat.stop")}</span>
+          </Button>
+        ) : (
+          <Button type="submit" data-send="true" size="icon" className="size-11 shrink-0" disabled={!canSend}>
+            {icon}
+            <span className="sr-only">{label}</span>
+          </Button>
+        )}
       </div>
     </form>
   );

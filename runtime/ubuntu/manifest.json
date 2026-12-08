@@ -1,0 +1,13 @@
+{
+  "distro": "ubuntu",
+  "version": "26.04",
+  "codename": "resolute",
+  "arch": "arm64",
+  "notes": "Rootfs for Cursor Phone APK / proot. First-run download + SHA-256 verify. Mirrors Termux proot-distro name ubuntu.",
+  "packages": ["bash", "curl", "ca-certificates", "python3", "nodejs", "npm", "git", "tmux"],
+  "agentInstall": "curl https://cursor.com/install -fsS | bash",
+  "bind": {
+    "webHost": "127.0.0.1",
+    "webPort": 3000
+  }
+}

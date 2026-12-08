@@ -1,5 +1,9 @@
 import { readFileSync, statSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
+
+import type { TranscriptMessage } from "@/lib/chat-record";
+import { cursorHome, requireWorkspace } from "@/lib/runtime-config";
 
 type SqliteDb = {
   prepare(sql: string): { all(): { value: unknown }[] };
@@ -13,10 +17,16 @@ function openDatabase(file: string) {
   return new sqlite.DatabaseSync(`file:${file}?mode=ro`, { readOnly: true });
 }
 
-import type { TranscriptMessage } from "@/lib/chat-record";
-
-const HOST = "/root/.grok/agent-host/sessions";
-const HISTORY = "/root/.grok/sessions/%2Froot/prompt_history.jsonl";
+const HOST = path.join(cursorHome(), "chats");
+function historyFile() {
+  return path.join(
+    os.homedir(),
+    ".grok",
+    "sessions",
+    encodeURIComponent(requireWorkspace().replaceAll("\\", "/")),
+    "prompt_history.jsonl",
+  );
+}
 
 type Timed = { at: number; role: "user" | "assistant"; text: string };
 type Cache = { stamp: string; messages: TranscriptMessage[] };
@@ -61,7 +71,7 @@ function parseAt(text: string, marker: string) {
 function userQueries(id: string): Timed[] {
   let raw = "";
   try {
-    raw = readFileSync(HISTORY, "utf8");
+    raw = readFileSync(historyFile(), "utf8");
   } catch {
     return [];
   }

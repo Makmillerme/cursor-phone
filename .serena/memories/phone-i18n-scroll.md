@@ -1,0 +1,5 @@
+Client i18n is uk/en via `web/lib/i18n.ts` (`translate`, `MessageKey`, `LOCALES`) and `web/components/i18n-provider.tsx`. Locale is stored in `settings.json` (`locale`, default `uk`) through `POST /api/settings`. Switcher is Settings → App → Language. UI strings go through `useI18n().t(key, vars)`; `document.documentElement.lang` follows locale. Launcher action titles stay English in both dictionaries (Cursor desktop wording).
+
+Scrollbars are hidden globally in `web/app/globals.css` (`scrollbar-width: none`, webkit display none) and on xterm viewport. Shadcn `ScrollArea` scrollbar is opacity-0 / w-0. Bottom/top sheets use `max-h-[85dvh]` + overflow-y-auto so long content (Models list) scrolls inside the sheet; Settings sheet is fixed `h-[85dvh]` with inner ScrollArea. File sheet is `flex flex-col overflow-hidden` so the file list ScrollArea can flex. Launcher/setup/loading are wrapped in `[data-shell]` so overflow-y-auto has a bounded height.
+
+API/agent error strings in `web/app/api/*` and `web/lib/agent-*.ts` are still Ukrainian-only; toasts show server messages as returned.

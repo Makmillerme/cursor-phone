@@ -1,27 +1,46 @@
 import type { TranscriptStep } from "@/lib/chat-record";
-import { acquire, type ChatEvent, type PromptImage } from "@/lib/grok-session";
+import { acquire, interruptSession, type ChatEvent, type PromptImage } from "@/lib/agent-session";
+import type { PromptFile } from "@/lib/prompt-files";
 import { readSlashCatalog, skillPrompt } from "@/lib/slash-catalog";
 import { appendMessages } from "@/lib/transcript";
 
-const MAX_IMAGES = 4;
-const MAX_DATA = 2_000_000;
+const MAX_ATTACHMENTS = 4;
+const MAX_IMAGE_DATA = 2_000_000;
+const MAX_FILE_DATA = 5_600_000;
+const IMAGE_MIME = /^image\/(jpeg|png|webp|gif)$/;
+const MIME = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/i;
 
-function readImages(value: unknown): PromptImage[] {
-  if (value == null) return [];
-  if (!Array.isArray(value)) throw new Error("Фото передані у неправильному вигляді");
-  if (value.length > MAX_IMAGES) throw new Error("Можна додати щонайбільше 4 фото");
-  return value.map((item) => {
-    const image = item as { mimeType?: unknown; data?: unknown };
-    const mimeType = typeof image.mimeType === "string" ? image.mimeType : "";
-    const data = typeof image.data === "string" ? image.data.replace(/\s/g, "") : "";
-    if (!/^image\/(jpeg|png|webp|gif)$/.test(mimeType)) {
-      throw new Error("Підтримуються лише фото jpeg, png, webp і gif");
+function fileName(value: unknown) {
+  const raw = typeof value === "string" ? value.replaceAll("\\", "/") : "";
+  const base = raw.split("/").pop()?.trim() ?? "";
+  const clean = [...base]
+    .filter((ch) => ch.charCodeAt(0) >= 32 && !'<>:"|?*'.includes(ch))
+    .join("")
+    .slice(0, 160);
+  return clean || "file";
+}
+
+function readAttachments(value: unknown): { images: PromptImage[]; files: PromptFile[] } {
+  if (value == null) return { images: [], files: [] };
+  if (!Array.isArray(value)) throw new Error("Файли передані у неправильному вигляді");
+  if (value.length > MAX_ATTACHMENTS) throw new Error("Можна додати щонайбільше 4 файли");
+  const images: PromptImage[] = [];
+  const files: PromptFile[] = [];
+  for (const item of value) {
+    const row = item as { mimeType?: unknown; data?: unknown; name?: unknown };
+    const mimeType =
+      typeof row.mimeType === "string" && MIME.test(row.mimeType)
+        ? row.mimeType
+        : "application/octet-stream";
+    const data = typeof row.data === "string" ? row.data.replace(/\s/g, "") : "";
+    const cap = IMAGE_MIME.test(mimeType) ? MAX_IMAGE_DATA : MAX_FILE_DATA;
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data) || data.length === 0 || data.length > cap) {
+      throw new Error("Файл не вдалося прочитати");
     }
-    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data) || data.length === 0 || data.length > MAX_DATA) {
-      throw new Error("Фото не вдалося прочитати");
-    }
-    return { mimeType, data };
-  });
+    if (IMAGE_MIME.test(mimeType)) images.push({ mimeType, data });
+    else files.push({ name: fileName(row.name), mimeType, data });
+  }
+  return { images, files };
 }
 
 export async function POST(request: Request) {
@@ -29,6 +48,7 @@ export async function POST(request: Request) {
   let threadId: string | null = null;
   let modeId: string | undefined;
   let images: PromptImage[] = [];
+  let files: PromptFile[] = [];
   let config: Record<string, string> | undefined;
   let skill = "";
   try {
@@ -52,7 +72,9 @@ export async function POST(request: Request) {
         return Response.json({ error: "Невідомий режим" }, { status: 400 });
       }
     }
-    images = readImages(body.images);
+    const attachments = readAttachments(body.images);
+    images = attachments.images;
+    files = attachments.files;
     if (body.config && typeof body.config === "object" && !Array.isArray(body.config)) {
       const next: Record<string, string> = {};
       for (const [key, value] of Object.entries(body.config as Record<string, unknown>)) {
@@ -67,7 +89,7 @@ export async function POST(request: Request) {
     return Response.json({ error: message }, { status: 400 });
   }
 
-  if (!text && images.length === 0) {
+  if (!text && images.length === 0 && files.length === 0) {
     return Response.json({ error: "Порожнє повідомлення" }, { status: 400 });
   }
 
@@ -123,17 +145,24 @@ export async function POST(request: Request) {
         }
         send(event);
       };
+      const onAbort = () => {
+        void interruptSession(threadId);
+      };
+      request.signal.addEventListener("abort", onAbort);
       try {
         const session = await acquire(threadId);
+        await session.ready();
+        threadId = session.currentId();
         publish({ type: "session", id: session.currentId(), forked: session.wasForked() });
-        await session.prompt({ text: agentText, images, modeId, config }, publish);
+        await session.prompt({ text: agentText, images, files, modeId, config }, publish);
       } catch (error) {
         const message = error instanceof Error ? error.message : "Невідома помилка";
-        send({ type: "error", message });
+        if (!/cancel/i.test(message) && !request.signal.aborted) send({ type: "error", message });
       } finally {
+        request.signal.removeEventListener("abort", onAbort);
         if (/^[0-9a-f-]{36}$/i.test(sessionId)) {
           await appendMessages(sessionId, [
-            { role: "user", text: text || "фото" },
+            { role: "user", text: text || (files.length ? "файл" : "фото") },
             {
               role: "assistant",
               text: assistant.text,

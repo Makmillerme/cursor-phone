@@ -35,6 +35,34 @@ export function explicitPage(text: string) {
 const LOCAL =
   /https?:\/\/(?:\[::1\]|localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d{2,5})?(?:\/[^\s<>"'`)\]}]*)?/gi;
 
+const MCP_DASHBOARD_PORTS = new Set(["24282", "6274", "6277"]);
+
+export function isMcpWebUi(url: string) {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "0.0.0.0") {
+      return false;
+    }
+    const path = `${parsed.pathname}${parsed.search}`.toLowerCase();
+    if (MCP_DASHBOARD_PORTS.has(parsed.port)) return true;
+    if (path.includes("dashboard") || path.includes("inspector") || path.includes("serena")) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function isSameOriginUrl(url: string, origin?: string) {
+  const base = origin ?? (typeof window !== "undefined" ? window.location.origin : "");
+  if (!base) return false;
+  try {
+    return new URL(url).origin === new URL(base).origin;
+  } catch {
+    return false;
+  }
+}
+
 export function textOf(value: unknown, limit = 12000) {
   const parts: string[] = [];
   let left = limit;

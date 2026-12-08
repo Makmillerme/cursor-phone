@@ -22,8 +22,13 @@ def main() -> None:
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
         os.environ["COLORTERM"] = "truecolor"
-        os.chdir("/root")
-        os.execvp("bash", ["bash", "-l"])
+        home = os.environ.get("CURSOR_PHONE_WORKSPACE") or os.environ.get("HOME") or "/"
+        try:
+            os.chdir(home)
+        except OSError:
+            pass
+        shell = os.environ.get("SHELL") or "bash"
+        os.execvp(shell, [shell, "-l"])
 
     control = 3
     set_size(fd, 24, 80)

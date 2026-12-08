@@ -3,6 +3,7 @@
 import { ChevronLeftIcon, PlusIcon, SquareStackIcon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import { useI18n } from "@/components/i18n-provider";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -31,19 +32,24 @@ type Page = {
   stamp: number;
 };
 
-type Hit = { title: string; url: string; snippet: string };
+type Hit = { title: string; url: string; snippet: string; source?: string };
 
 type FeedItem = { id: string; title: string; author: string; length: string; views: string };
 
 type FeedState = { url: string; title: string; status: "loading" | "ready" | "empty"; items: FeedItem[] };
 
-type ResultState = { query: string; status: "loading" | "ready" | "empty"; items: Hit[] };
+type ResultState = {
+  query: string;
+  status: "loading" | "ready" | "empty";
+  items: Hit[];
+  source?: string | null;
+};
 
 const control =
   "size-10 shrink-0 border border-input bg-background hover:bg-muted dark:bg-background dark:hover:bg-muted";
 
 function blankPage(id: string): Page {
-  return { id, title: "Пошук", draft: "", visits: [{ kind: "home" }], index: 0, stamp: 0 };
+  return { id, title: "Search", draft: "", visits: [{ kind: "home" }], index: 0, stamp: 0 };
 }
 
 const embedCache = new Map<string, boolean>();
@@ -88,15 +94,15 @@ function useEmbed(url: string | null) {
   return state.mode;
 }
 
-function visitTitle(visit: Visit) {
-  if (visit.kind === "home") return "Пошук";
+function visitTitle(visit: Visit, search = "Search", tab = "Tab") {
+  if (visit.kind === "home") return search;
   if (visit.kind === "search") return visit.query.length > 28 ? `${visit.query.slice(0, 28)}…` : visit.query;
   try {
     const parsed = new URL(visit.url);
     const port = parsed.port ? `:${parsed.port}` : "";
     return `${parsed.hostname.replace(/^www\./, "")}${port}`;
   } catch {
-    return "Вкладка";
+    return tab;
   }
 }
 
@@ -125,11 +131,13 @@ function withVisit(page: Page, visit: Visit) {
 }
 
 export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
+  const { t } = useI18n();
   const [pages, setPages] = useState<Page[]>([blankPage("home")]);
   const [active, setActive] = useState("home");
   const [tabsOpen, setTabsOpen] = useState(false);
   const [results, setResults] = useState<Record<string, ResultState>>({});
   const [feeds, setFeeds] = useState<Record<string, FeedState>>({});
+  const [challengeUrl, setChallengeUrl] = useState<string | null>(null);
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
   const pullRef = useRef({ y: 0, top: 0 });
@@ -163,6 +171,7 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
 
   function back() {
     if (!page || page.index === 0) return;
+    setChallengeUrl(null);
     patch(page.id, (item) => {
       const index = item.index - 1;
       const previous = item.visits[index];
@@ -201,6 +210,7 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
   }
 
   function place(url: string) {
+    setChallengeUrl(null);
     const current = pagesRef.current;
     const same = current.find((item) => item.visits.some((entry) => entry.kind === "page" && entry.url === url));
     if (same) {
@@ -235,6 +245,17 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       const data = event.data as { type?: string; url?: string; query?: string };
+      if (data?.type === "cursor-phone-blocked" && typeof data.url === "string" && data.url) {
+        const current = pagesRef.current.find((item) => item.id === active) ?? pagesRef.current[0];
+        if (!current) return;
+        const next = pagesRef.current.map((item) =>
+          item.id === current.id ? { ...item, draft: data.url!, title: visitTitle({ kind: "page", url: data.url! }) } : item,
+        );
+        pagesRef.current = next;
+        setPages(next);
+        setChallengeUrl(data.url);
+        return;
+      }
       const current = pagesRef.current.find((item) => item.id === active) ?? pagesRef.current[0];
       if (!current) return;
       const query = data?.type === "cursor-phone-search" ? data.query?.trim() : "";
@@ -264,16 +285,23 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
     }));
     void fetch(`/api/search?q=${encodeURIComponent(query)}`, { cache: "no-store" })
       .then((response) => response.json())
-      .then((body: { results?: Hit[] }) => {
+      .then((body: { results?: Hit[]; source?: string | null }) => {
         if (cancel) return;
         const items = body.results ?? [];
         setResults((current) => ({
           ...current,
-          [id]: { query, status: items.length > 0 ? "ready" : "empty", items },
+          [id]: {
+            query,
+            status: items.length > 0 ? "ready" : "empty",
+            items,
+            source: body.source ?? items[0]?.source ?? null,
+          },
         }));
       })
       .catch(() => {
-        if (!cancel) setResults((current) => ({ ...current, [id]: { query, status: "empty", items: [] } }));
+        if (!cancel) {
+          setResults((current) => ({ ...current, [id]: { query, status: "empty", items: [], source: null } }));
+        }
       });
     return () => {
       cancel = true;
@@ -316,9 +344,15 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
   }, [page?.id, page?.stamp, visit?.kind, visit?.kind === "page" ? visit.url : ""]);
 
   if (!page || !visit) return null;
+  const searchLabel = t("browser.search");
+  const tabLabel = t("browser.tab");
+  const pageTitle = (item: Page) => visitTitle(item.visits[item.index] ?? item.visits[0], searchLabel, tabLabel);
   const found = results[page.id];
   const catalog = visit.kind === "page" && !video && youtubeCatalog(visit.url);
   const feed = feeds[page.id];
+  const showChallenge = Boolean(
+    challengeUrl && visit.kind === "page" && (visit.url === challengeUrl || page.draft === challengeUrl),
+  );
 
   function rememberPull(target: HTMLElement, y: number) {
     pullRef.current = { y, top: target.scrollTop };
@@ -334,6 +368,7 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
         className="flex items-center gap-1 border-b bg-background px-2 py-2"
         onSubmit={(event) => {
           event.preventDefault();
+          setChallengeUrl(null);
           openDraft();
         }}
       >
@@ -346,12 +381,12 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
           onClick={back}
         >
           <ChevronLeftIcon />
-          <span className="sr-only">Назад</span>
+          <span className="sr-only">{t("browser.back")}</span>
         </Button>
         <Input
           value={page.draft}
           onChange={(event) => patch(page.id, (item) => ({ ...item, draft: event.target.value }))}
-          placeholder="Пошук або адреса"
+          placeholder={t("browser.orAddress")}
           inputMode="search"
           enterKeyHint="search"
           autoCapitalize="none"
@@ -363,12 +398,12 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
           <SheetTrigger asChild>
             <Button type="button" variant="ghost" size="icon-lg" className={control}>
               <SquareStackIcon />
-              <span className="sr-only">Вкладки</span>
+              <span className="sr-only">{t("browser.tabs")}</span>
             </Button>
           </SheetTrigger>
           <SheetContent side="bottom" className="bg-background pb-[max(1rem,env(safe-area-inset-bottom))]">
             <SheetHeader>
-              <SheetTitle>Вкладки</SheetTitle>
+              <SheetTitle>{t("browser.tabs")}</SheetTitle>
             </SheetHeader>
             <div className="flex max-h-80 flex-col gap-1 overflow-y-auto px-4 pb-2">
               {pages.map((item) => (
@@ -384,11 +419,11 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
                       setTabsOpen(false);
                     }}
                   >
-                    <span className="truncate">{item.title}</span>
+                    <span className="truncate">{pageTitle(item)}</span>
                   </Button>
                   <Button type="button" variant="ghost" size="icon" onClick={() => close(item.id)}>
                     <XIcon />
-                    <span className="sr-only">Закрити {item.title}</span>
+                    <span className="sr-only">{t("browser.closeTab", { title: pageTitle(item) })}</span>
                   </Button>
                 </div>
               ))}
@@ -397,9 +432,33 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
         </Sheet>
         <Button type="button" variant="ghost" size="icon-lg" className={control} onClick={add}>
           <PlusIcon />
-          <span className="sr-only">Нова вкладка</span>
+          <span className="sr-only">{t("browser.newTab")}</span>
         </Button>
       </form>
+      {showChallenge && challengeUrl ? (
+        <div className="flex items-center gap-2 border-b bg-muted/40 px-3 py-2">
+          <p className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
+            {t("browser.challenge")}
+          </p>
+          <Button type="button" size="sm" className="shrink-0" asChild>
+            <a href={challengeUrl} target="_blank" rel="noopener noreferrer">
+              {t("browser.openExternal")}
+            </a>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="shrink-0"
+            onClick={() => {
+              setChallengeUrl(null);
+              reload();
+            }}
+          >
+            {t("browser.retry")}
+          </Button>
+        </div>
+      ) : null}
       {visit.kind === "page" ? (
         video ? (
           <iframe
@@ -421,7 +480,7 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
               </div>
             ) : feed.status === "empty" ? (
               <p className="px-6 py-16 text-center font-mono text-sm text-muted-foreground">
-                Стрічка не відкрилась. Потягни вниз, щоб повторити.
+                {t("browser.feedFail")}
               </p>
             ) : (
               <div className="flex flex-col gap-1 px-2 py-2">
@@ -515,19 +574,27 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
           onTouchEnd={(event) => releasePull(event.changedTouches[0]?.clientY ?? 0)}
         >
           {visit.kind === "home" ? (
-            <p className="px-6 py-16 text-center font-mono text-sm text-muted-foreground">
-              Введи запит або адресу зверху
-            </p>
+            <div className="flex flex-col gap-3 px-6 py-16 text-center font-mono text-sm text-muted-foreground">
+              <p>{t("browser.empty")}</p>
+              <p className="text-xs">{t("browser.searchHint")}</p>
+            </div>
           ) : found?.status === "loading" && found.items.length === 0 ? (
             <div className="flex justify-center py-16">
               <Spinner />
             </div>
           ) : found?.status === "empty" ? (
             <p className="px-6 py-16 text-center font-mono text-sm text-muted-foreground">
-              Нічого не знайдено. Потягни вниз, щоб повторити.
+              {t("browser.nothing")}
             </p>
           ) : (
             <div className="flex flex-col gap-1 px-2 py-2">
+              {found?.source ? (
+                <p className="px-3 py-1 font-mono text-[11px] text-muted-foreground">
+                  {t("browser.source", {
+                    source: found.source === "google" ? "Google" : found.source === "bing" ? "Bing" : "DuckDuckGo",
+                  })}
+                </p>
+              ) : null}
               {(found?.items ?? []).map((hit) => (
                 <Button
                   key={hit.url}
@@ -538,6 +605,9 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
                 >
                   <span className="w-full truncate font-mono text-sm">{hit.title}</span>
                   <span className="w-full truncate text-xs font-normal text-muted-foreground">{hit.url}</span>
+                  {hit.snippet ? (
+                    <span className="line-clamp-2 w-full text-xs font-normal text-muted-foreground">{hit.snippet}</span>
+                  ) : null}
                 </Button>
               ))}
             </div>

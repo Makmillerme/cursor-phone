@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { JetBrains_Mono } from "next/font/google";
 
+import { I18nProvider } from "@/components/i18n-provider";
 import { ThemeProvider } from "@/components/theme-provider";
 import { Toaster } from "@/components/ui/sonner";
 
@@ -13,7 +14,7 @@ const jetbrains = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: "Cursor",
-  description: "Локальний чат і термінал на телефоні",
+  description: "Local chat and terminal on your phone",
   applicationName: "Cursor",
   appleWebApp: {
     capable: true,
@@ -36,11 +37,17 @@ export const viewport: Viewport = {
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <html lang="uk" className={`${jetbrains.variable} dark h-full antialiased`}>
+    <html
+      lang="uk"
+      className={`${jetbrains.variable} dark h-full antialiased`}
+      suppressHydrationWarning
+    >
       <body className="fixed inset-0 overflow-hidden bg-background font-sans text-foreground">
         <ThemeProvider>
-          {children}
-          <Toaster />
+          <I18nProvider>
+            {children}
+            <Toaster />
+          </I18nProvider>
         </ThemeProvider>
       </body>
     </html>

@@ -1,0 +1,22 @@
+#!/bin/sh
+DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+PARENT=$(CDPATH= cd -- "$DIR/.." && pwd)
+NODE="${CURSOR_PHONE_NODE:-node}"
+NAME=$(basename "$0")
+for arg in "$@"; do
+  case "$arg" in
+    http://*|https://*)
+      exec "$NODE" "$PARENT/open-in-phone-browser.mjs" "$@"
+      ;;
+  esac
+done
+OLDIFS=$IFS
+IFS=:
+for p in $PATH; do
+  [ "$p" = "$DIR" ] && continue
+  if [ -x "$p/$NAME" ]; then
+    IFS=$OLDIFS
+    exec "$p/$NAME" "$@"
+  fi
+done
+exit 0

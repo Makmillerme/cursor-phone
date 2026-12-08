@@ -1,7 +1,5 @@
-# Embedded terminal
+# PTY HTTP chatter (2026-12-08)
 
-The web app already runs inside the Ubuntu proot started by `start cursor`. Termux is the Android host and cannot be embedded in the page.
+Dev log flood of `POST /api/pty` while watching agent shell was xterm `ResizeObserver` + `fit()` posting `action:resize` on every reflow. Agent shell has `term: null`, so `ptyResize` was a no-op — wasted roundtrips. `GET /api/pty?output=1` is MCP `read_terminal` (OK, 2ms). `GET /api/threads` is 12s poll + hydrate `?id=` (~5ms), fine.
 
-The Термінал tab is not a shell. `app/api/terminal/route.ts` runs `bash --noprofile --norc -c` once and SIGKILLs it after 30 seconds. No stdin, no PTY, no interactive programs.
-
-A real terminal of this Ubuntu is possible later: a browser terminal bound to one persistent login shell (PTY) owned by the Next server. That shell can install and update Ubuntu packages and the grok CLI. It does not reach Termux `pkg`, and it does not start the Electron Cursor IDE (no DISPLAY).
+Fix in `TermPane`: skip resize POST for `readOnly` (agent tabs); skip if host size / rows/cols unchanged; debounce 280ms; ignore tiny/hidden panes.

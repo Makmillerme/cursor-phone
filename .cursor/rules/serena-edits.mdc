@@ -1,0 +1,12 @@
+---
+description: All code and project file edits go through Serena MCP
+alwaysApply: true
+---
+
+# Serena-only edits
+
+- Before coding, call Serena `initial_instructions` if it is not already in context, then `activate_project` for this repo.
+- Apply every code change with Serena tools: `replace_content`, `replace_in_files`, `replace_symbol_body`, `insert_before_symbol`, `insert_after_symbol`, `create_text_file`. Do not use Cursor `StrReplace`, `Write`, or other non-Serena file editors.
+- Prefer targeted `replace_content` (regex for long spans) over rewriting a whole file.
+- If Serena reports no language server, still use Serena `create_text_file` / `replace_content`; do not fall back to manual edits.
+- After the task, `write_memory` with what changed.

@@ -1,19 +1,43 @@
 "use client";
 
+import { FileCodeIcon, GlobeIcon, MessageSquareIcon, TerminalIcon } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 import { BrowserScreen } from "@/components/browser-screen";
 import { ChatProvider, useChatModel } from "@/components/chat-model";
 import { ChatScreen } from "@/components/chat-screen";
+import { EditorScreen } from "@/components/editor-screen";
 import { FileSheet } from "@/components/file-sheet";
+import { ProjectLauncher } from "@/components/project-launcher";
+import { SettingsSheet } from "@/components/settings-sheet";
+import { SetupWizard } from "@/components/setup-wizard";
 import { TerminalScreen } from "@/components/terminal-screen";
 import { ThreadSheet } from "@/components/thread-sheet";
+import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useI18n } from "@/components/i18n-provider";
 import { openInBrowser } from "@/lib/browser-open";
+import { prefetchSheets, resetSheetData } from "@/lib/sheet-data";
 
-function Shell() {
+type Phase = "loading" | "setup" | "launcher" | "workspace";
+
+function unlockPointer() {
+  document.body.style.removeProperty("pointer-events");
+}
+
+function Shell({
+  onLeaveWorkspace,
+  onLoggedOut,
+}: {
+  onLeaveWorkspace: () => void;
+  onLoggedOut: () => void;
+}) {
   const { insert } = useChatModel();
+  const { t } = useI18n();
   const [tab, setTab] = useState("chat");
+  const [sawTerminal, setSawTerminal] = useState(false);
+  const [sawCode, setSawCode] = useState(false);
+  const [editorPath, setEditorPath] = useState<string | null>(null);
   const revealBrowser = useCallback(() => setTab("browser"), []);
 
   useEffect(() => {
@@ -70,30 +94,84 @@ function Shell() {
 
   return (
     <div data-shell className="mx-auto flex w-full max-w-lg min-w-0 flex-col overflow-x-hidden bg-background">
-      <Tabs value={tab} onValueChange={setTab} className="min-h-0 flex-1 gap-0">
+      <Tabs
+        value={tab}
+        onValueChange={(value) => {
+          setTab(value);
+          if (value === "terminal") setSawTerminal(true);
+          if (value === "code") setSawCode(true);
+        }}
+        className="min-h-0 flex-1 gap-0"
+      >
         <div className="flex items-center gap-2 border-b px-2 py-2 pt-[max(0.5rem,env(safe-area-inset-top))]">
-          <ThreadSheet />
-          <TabsList className="grid h-10 min-w-0 flex-1 grid-cols-3">
-            <TabsTrigger value="chat" className="px-1 text-xs">
-              Чат
+          <ThreadSheet onLoggedOut={onLoggedOut} />
+          <TabsList className="grid h-10 min-w-0 flex-1 grid-cols-4">
+            <TabsTrigger value="chat" className="px-0">
+              <MessageSquareIcon className="size-4" />
+              <span className="sr-only">{t("nav.chat")}</span>
             </TabsTrigger>
-            <TabsTrigger value="terminal" className="px-1 text-xs">
-              Термінал
+            <TabsTrigger value="terminal" className="px-0">
+              <TerminalIcon className="size-4" />
+              <span className="sr-only">{t("nav.terminal")}</span>
             </TabsTrigger>
-            <TabsTrigger value="browser" className="px-1 text-xs">
-              Браузер
+            <TabsTrigger value="browser" className="px-0">
+              <GlobeIcon className="size-4" />
+              <span className="sr-only">{t("nav.browser")}</span>
+            </TabsTrigger>
+            <TabsTrigger value="code" className="px-0">
+              <FileCodeIcon className="size-4" />
+              <span className="sr-only">{t("nav.code")}</span>
             </TabsTrigger>
           </TabsList>
-          <FileSheet onInsert={insert} />
+          <FileSheet
+            onOpenFile={(path) => {
+              setEditorPath(path);
+              setSawCode(true);
+              setTab("code");
+            }}
+            onLeaveWorkspace={onLeaveWorkspace}
+          />
         </div>
-        <div className={tab === "chat" ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden" : "hidden"}>
-          <ChatScreen />
-        </div>
-        <div className={tab === "terminal" ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden" : "hidden"}>
-          <TerminalScreen />
-        </div>
-        <div className={tab === "browser" ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden" : "hidden"}>
-          <BrowserScreen onReveal={revealBrowser} />
+        <div className="relative min-h-0 min-w-0 flex-1">
+          <div
+            className={`absolute inset-0 flex min-h-0 min-w-0 flex-col overflow-x-hidden ${
+              tab === "chat" ? "z-10" : "z-0 invisible pointer-events-none"
+            }`}
+            aria-hidden={tab !== "chat"}
+          >
+            <ChatScreen visible={tab === "chat"} />
+          </div>
+          {sawTerminal ? (
+            <div
+              className={
+                tab === "terminal"
+                  ? "absolute inset-0 z-20 flex min-h-0 min-w-0 flex-col overflow-hidden"
+                  : "hidden"
+              }
+            >
+              <TerminalScreen />
+            </div>
+          ) : null}
+          <div
+            className={
+              tab === "browser"
+                ? "absolute inset-0 z-20 flex min-h-0 min-w-0 flex-col overflow-x-hidden"
+                : "hidden"
+            }
+          >
+            <BrowserScreen onReveal={revealBrowser} />
+          </div>
+          {sawCode ? (
+            <div
+              className={
+                tab === "code"
+                  ? "absolute inset-0 z-20 flex min-h-0 min-w-0 flex-col overflow-x-hidden"
+                  : "hidden"
+              }
+            >
+              <EditorScreen path={editorPath} onInsert={insert} />
+            </div>
+          ) : null}
         </div>
       </Tabs>
     </div>
@@ -101,9 +179,106 @@ function Shell() {
 }
 
 export function PhoneShell() {
+  const [phase, setPhase] = useState<Phase>("loading");
+  const [workspaceKey, setWorkspaceKey] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [autoNew, setAutoNew] = useState(false);
+
+  async function boot() {
+    const [setupRes, workspaceRes] = await Promise.all([
+      fetch("/api/setup", { cache: "no-store" }),
+      fetch("/api/workspace", { cache: "no-store" }),
+    ]);
+    const setup = (await setupRes.json()) as { ready?: boolean };
+    if (!setup.ready) {
+      setPhase("setup");
+      setWorkspaceKey(null);
+      return;
+    }
+    void prefetchSheets();
+    const workspace = (await workspaceRes.json()) as {
+      target?: { kind: string } | null;
+      label?: string | null;
+      workspace?: string | null;
+    };
+    if (workspace.target) {
+      setWorkspaceKey(workspace.label || workspace.workspace || "workspace");
+      setPhase("workspace");
+      return;
+    }
+    setWorkspaceKey(null);
+    setPhase("launcher");
+  }
+
+  useEffect(() => {
+    void boot().catch(() => setPhase("setup"));
+  }, []);
+
+  if (phase === "loading") {
+    return (
+      <div data-shell className="mx-auto flex w-full max-w-lg min-h-0 flex-col items-center justify-center overflow-hidden bg-background">
+        <Spinner />
+      </div>
+    );
+  }
+
+  if (phase === "setup") {
+    return (
+      <div data-shell className="mx-auto flex w-full max-w-lg min-h-0 flex-col overflow-hidden bg-background">
+        <SetupWizard
+          onReady={() => {
+            void prefetchSheets();
+            setPhase("launcher");
+          }}
+        />
+      </div>
+    );
+  }
+
+  if (phase === "launcher") {
+    return (
+      <div data-shell className="mx-auto flex w-full max-w-lg min-h-0 flex-col overflow-hidden bg-background">
+        <ProjectLauncher
+          onReady={(label) => {
+            void prefetchSheets();
+            setWorkspaceKey(label);
+            setAutoNew(true);
+            setPhase("workspace");
+          }}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
+        <SettingsSheet
+          open={settingsOpen}
+          onOpenChange={(next) => {
+            setSettingsOpen(next);
+            if (!next) unlockPointer();
+          }}
+          showTrigger={false}
+          onLoggedOut={() => {
+            unlockPointer();
+            setWorkspaceKey(null);
+            setPhase("setup");
+          }}
+        />
+      </div>
+    );
+  }
+
   return (
-    <ChatProvider>
-      <Shell />
+    <ChatProvider key={workspaceKey || "workspace"} autoNew={autoNew}>
+      <Shell
+        onLeaveWorkspace={() => {
+          unlockPointer();
+          resetSheetData();
+          setWorkspaceKey(null);
+          setPhase("launcher");
+        }}
+        onLoggedOut={() => {
+          unlockPointer();
+          setWorkspaceKey(null);
+          setPhase("setup");
+        }}
+      />
     </ChatProvider>
   );
 }

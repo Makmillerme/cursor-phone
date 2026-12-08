@@ -1,0 +1,7 @@
+Code editor is a first-class 4th icon tab (Chat / Terminal / Browser / Code) in `web/components/phone-shell.tsx`. TabsList is `grid-cols-4` with Lucide `MessageSquareIcon`, `TerminalIcon`, `GlobeIcon`, `FileCodeIcon` and sr-only `nav.*` labels. Browser stays; do not drop it.
+
+Engine: CodeMirror 6 via `@uiw/react-codemirror` + `vscodeDark` (`@uiw/codemirror-theme-vscode`). Screen: `web/components/editor-screen.tsx`. Chrome is shadcn `Button`; no Monaco; official shadcn has no CM/Monaco primitive (only textarea). Langs by extension: js/ts/json/html/css/md/py, else plaintext + line wrapping. Height: `[data-editor] .cm-theme` and `.cm-editor` must be `height: 100%` plus `className="h-full"` on CodeMirror, otherwise the wrapper stays one line. Background `#1e1e1e` in `globals.css` so the pane reads as an editor on dark shell.
+
+FileSheet is explorer only: tap a file closes the sheet and calls `onOpenFile(path)` → Code tab. No inline `<pre>` preview. Empty Code tab CTA: pick a file in Files. Toolbar: filename, dirty `•`, Insert (`files.insert` → chat `insert(path)`), Save.
+
+API: GET `/api/files?edit=1&path=` reads up to 400KB (`readWorkspaceFile(..., { forEdit: true })`); binary/truncated refused in the editor. POST `{ op: "write", path, content }` → `writeWorkspaceFile` (local `writeFile` utf8, SSH `writeRemoteTextAbsolute`). Preview GET still exists with 24k cap. i18n: `nav.code` + `editor.*` uk/en.

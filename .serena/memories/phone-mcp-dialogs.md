@@ -1,0 +1,1 @@
+DialogFooter is `flex-row`. MCP add/json Save and Cancel sit on one row (`flex-1`), not stacked.

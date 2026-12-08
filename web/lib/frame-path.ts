@@ -1,5 +1,32 @@
 const MARKER = "/api/frame/";
 
+/** Trackers/ads that explode request volume when rewritten through the frame proxy. */
+const BLOCKED_DOMAINS = [
+  "googletagmanager.com",
+  "google-analytics.com",
+  "googlesyndication.com",
+  "doubleclick.net",
+  "googleadservices.com",
+  "adservice.google.com",
+  "adtrafficquality.google",
+  "sharethis.com",
+  "facebook.net",
+  "facebook.com",
+  "hotjar.com",
+  "scorecardresearch.com",
+  "quantserve.com",
+  "adsrvr.org",
+  "taboola.com",
+  "outbrain.com",
+  "criteo.com",
+  "amazon-adsystem.com",
+];
+
+export function isBlockedProxyHost(hostname: string) {
+  const host = hostname.toLowerCase();
+  return BLOCKED_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
 export function framePath(target: string) {
   const resolved = new URL(target);
   if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
@@ -35,6 +62,7 @@ export function proxied(value: string, page: string) {
   try {
     const resolved = schemeRelative ? new URL(`https:${trimmed}`) : new URL(trimmed, page);
     if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return trimmed;
+    if (isBlockedProxyHost(resolved.hostname)) return "about:blank";
     return framePath(resolved.toString());
   } catch {
     return trimmed;
@@ -131,6 +159,8 @@ function clientBootstrap(page: string) {
   const encoded = JSON.stringify(page).replace(/</g, "\\u003c");
   return `<script>(function(){
 var PAGE=${encoded};
+var PAGE_URL=new URL(PAGE);
+var navigating=false;
 function path(abs){
   var url=new URL(abs);
   return location.origin+"/api/frame/"+url.protocol.replace(":","")+"/"+url.host+url.pathname+url.search+url.hash;
@@ -159,6 +189,41 @@ function proxiedSrcset(value){
     return proxied(url)+rest;
   }).join(", ");
 }
+function realHref(){
+  try{return realLocationHref.get.call(window.location);}catch(e){return String(window.location);}
+}
+function siteUrl(){
+  try{
+    var current=new URL(realHref());
+    var prefix="/api/frame/";
+    if(current.pathname.indexOf(prefix)!==0) return new URL(PAGE);
+    var rest=current.pathname.slice(prefix.length);
+    var protoEnd=rest.indexOf("/");
+    if(protoEnd<=0) return new URL(PAGE);
+    var proto=rest.slice(0,protoEnd);
+    var after=rest.slice(protoEnd+1);
+    var hostEnd=after.indexOf("/");
+    var host=hostEnd<0?after:after.slice(0,hostEnd);
+    var pathPart=hostEnd<0?"/":after.slice(hostEnd);
+    return new URL(proto+"://"+host+pathPart+current.search+current.hash);
+  }catch(e){return new URL(PAGE);}
+}
+function frameNavigate(url){
+  try{
+    var target=new URL(String(url),siteUrl().href);
+    if(!/^https?:/i.test(target.href)) return null;
+    var current=siteUrl();
+    if(target.href===current.href) return null;
+    return path(target.href);
+  }catch(e){return null;}
+}
+function go(url){
+  var next=frameNavigate(url);
+  if(!next||navigating) return;
+  if(next===realHref()) return;
+  navigating=true;
+  try{realLocationAssign.call(window.location,next);}finally{setTimeout(function(){navigating=false;},0);}
+}
 function hook(ctor,prop,mapper){
   if(!ctor) return;
   var desc=Object.getOwnPropertyDescriptor(ctor.prototype,prop);
@@ -177,23 +242,19 @@ hook(window.HTMLObjectElement,"data");
 hook(window.HTMLAnchorElement,"href");
 hook(window.HTMLFormElement,"action");
 hook(window.HTMLVideoElement,"poster");
-if(window.HTMLIFrameElement){
-  hook(window.HTMLIFrameElement,"src",function(value){try{return new URL(String(value),PAGE).href;}catch(e){return value;}});
-}
+if(window.HTMLIFrameElement){ hook(window.HTMLIFrameElement,"src",proxied); }
 var setAttribute=Element.prototype.setAttribute;
 Element.prototype.setAttribute=function(name,value){
   var key=String(name).toLowerCase();
   var tag=this.tagName||"";
-  if((tag==="IFRAME"||tag==="EMBED"||tag==="FRAME")&&(key==="src"||key==="data")){
-    try{value=new URL(String(value),PAGE).href;}catch(e){}
-  } else if(key==="srcset"||key==="data-srcset") value=proxiedSrcset(value);
+  if((tag==="IFRAME"||tag==="EMBED"||tag==="FRAME")&&(key==="src"||key==="data")) value=proxied(value);
+  else if(key==="srcset"||key==="data-srcset") value=proxiedSrcset(value);
   else if(/^(href|src|action|poster|formaction|cite|data-src|data)$/.test(key)) value=proxied(value);
   return setAttribute.call(this,name,value);
 };
 var open=XMLHttpRequest.prototype.open;
 XMLHttpRequest.prototype.open=function(method,url){
-  var args=[method,proxied(url)].concat([].slice.call(arguments,2));
-  return open.apply(this,args);
+  return open.apply(this,[method,proxied(url)].concat([].slice.call(arguments,2)));
 };
 var origFetch=window.fetch;
 window.fetch=function(input,init){
@@ -209,23 +270,77 @@ if(navigator.serviceWorker){
 var push=history.pushState;
 history.pushState=function(state,title,url){
   if(url==null) return push.call(this,state,title,url);
-  return push.call(this,state,title,proxied(String(url)));
+  var next=frameNavigate(url);
+  return push.call(this,state,title,next||realHref());
 };
 var replace=history.replaceState;
 history.replaceState=function(state,title,url){
   if(url==null) return replace.call(this,state,title,url);
-  return replace.call(this,state,title,proxied(String(url)));
+  var next=frameNavigate(url);
+  return replace.call(this,state,title,next||realHref());
 };
+var locProto=Location.prototype;
+var realLocationHref=Object.getOwnPropertyDescriptor(locProto,"href")||Object.getOwnPropertyDescriptor(window.location,"href");
+var realLocationAssign=locProto.assign.bind(window.location);
+var realLocationReplace=locProto.replace.bind(window.location);
+function spoof(getter){
+  return {configurable:true,enumerable:true,get:getter};
+}
+try{
+  Object.defineProperty(locProto,"href",{
+    configurable:true,enumerable:true,
+    get:function(){return siteUrl().href;},
+    set:function(value){go(value);}
+  });
+  Object.defineProperty(locProto,"pathname",Object.assign(spoof(function(){return siteUrl().pathname;}),{
+    set:function(value){var cur=siteUrl(); go(cur.origin+String(value)+cur.search+cur.hash);}
+  }));
+  Object.defineProperty(locProto,"search",Object.assign(spoof(function(){return siteUrl().search;}),{
+    set:function(value){var cur=siteUrl(); go(cur.origin+cur.pathname+String(value)+cur.hash);}
+  }));
+  Object.defineProperty(locProto,"hash",Object.assign(spoof(function(){return siteUrl().hash;}),{
+    set:function(value){var cur=siteUrl(); go(cur.origin+cur.pathname+cur.search+String(value));}
+  }));
+  Object.defineProperty(locProto,"host",spoof(function(){return siteUrl().host;}));
+  Object.defineProperty(locProto,"hostname",spoof(function(){return siteUrl().hostname;}));
+  Object.defineProperty(locProto,"origin",spoof(function(){return siteUrl().origin;}));
+  Object.defineProperty(locProto,"protocol",spoof(function(){return siteUrl().protocol;}));
+  Object.defineProperty(locProto,"port",spoof(function(){return siteUrl().port;}));
+  locProto.assign=function(url){go(url);};
+  locProto.replace=function(url){
+    var next=frameNavigate(url);
+    if(!next||navigating) return;
+    if(next===realHref()) return;
+    navigating=true;
+    try{realLocationReplace(next);}finally{setTimeout(function(){navigating=false;},0);}
+  };
+}catch(e){}
 document.addEventListener("click",function(event){
   if(event.defaultPrevented) return;
   var node=event.target;
   while(node&&node.tagName!=="A"&&node.tagName!=="AREA") node=node.parentElement;
   if(!node) return;
-  var target=node.getAttribute("data-browse");
-  if(!target) return;
+  var browse=node.getAttribute("data-browse");
+  if(browse){
+    event.preventDefault();
+    try{parent.postMessage({type:"cursor-phone-browse",url:browse},new URL(realHref()).origin);}catch(e){}
+    return;
+  }
+  var href=node.getAttribute("href");
+  if(!href||/^(mailto:|javascript:|#)/i.test(href.trim())) return;
+  if(node.hasAttribute("download")) return;
+  var next=frameNavigate(href);
+  if(!next) return;
   event.preventDefault();
-  parent.postMessage({type:"cursor-phone-browse",url:target},location.origin);
-});
+  go(href);
+},true);
+document.addEventListener("submit",function(event){
+  var form=event.target;
+  if(!form) return;
+  var action=form.getAttribute("action")||form.action||PAGE;
+  var next=frameNavigate(action);
+  if(next) form.setAttribute("action",next);
+},true);
 })();</script>`;
 }
 

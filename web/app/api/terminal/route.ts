@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 
+import { requireWorkspace } from "@/lib/runtime-config";
+
 export async function POST(request: Request) {
   let command = "";
   try {
@@ -13,6 +15,14 @@ export async function POST(request: Request) {
     return Response.json({ error: "Порожня команда" }, { status: 400 });
   }
 
+  let cwd: string;
+  try {
+    cwd = requireWorkspace();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Не обрано робочу директорію";
+    return Response.json({ error: message }, { status: 400 });
+  }
+
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     start(controller) {
@@ -23,7 +33,7 @@ export async function POST(request: Request) {
       };
 
       const child = spawn("bash", ["--noprofile", "--norc", "-c", command], {
-        cwd: "/root",
+        cwd,
         env: process.env,
       });
 

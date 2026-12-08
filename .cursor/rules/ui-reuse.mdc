@@ -1,0 +1,11 @@
+---
+description: Reuse existing shadcn/ui components instead of inventing new ones
+alwaysApply: true
+---
+
+# Reuse existing UI
+
+- Search `web/components/ui/` and current screens before adding markup. If a shadcn primitive already exists (Button, Input, Sheet, ScrollArea, Switch, Tabs, Card), use it.
+- Do not create custom primitives (raw `<button>`, `<input>`, homemade modals/scroll areas) when a registry component covers the case. Add missing shadcn pieces via CLI, then customize with `className`.
+- Same interaction = same component: launcher rows, settings actions, and sheet close all use `Button` / `buttonVariants`, not a new card-button.
+- Layout stays Tailwind Flex/Grid. Do not copy-paste a near-duplicate component under a new name; extract a shared component in `web/components/` instead.

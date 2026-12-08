@@ -2,21 +2,11 @@ import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { SessionCommand } from "@/lib/chat-record";
+import { commandDirs, skillRoots } from "@/lib/runtime-config";
 
-const SKILL_ROOTS: { dir: string; source: "cursor" | "grok" }[] = [
-  { dir: "/root/.cursor/skills", source: "cursor" },
-  { dir: "/root/.cursor/skills-cursor", source: "cursor" },
-  { dir: "/root/cursor-phone/.cursor/skills", source: "cursor" },
-  { dir: "/root/.grok/skills", source: "grok" },
-  { dir: "/root/.grok/managed-skills", source: "grok" },
-  { dir: "/root/.grok/bundled/skills", source: "grok" },
-  { dir: "/root/cursor-phone/.grok/skills", source: "grok" },
-];
+const SKILL_ROOTS: { dir: string; source: "cursor" | "grok" }[] = skillRoots();
 
-const COMMAND_ROOTS = [
-  "/root/.cursor/commands",
-  "/root/cursor-phone/.cursor/commands",
-];
+const COMMAND_ROOTS = commandDirs();
 
 const NAME = /^[A-Za-z0-9_.:-]{1,64}$/;
 
@@ -71,26 +61,28 @@ async function readSkills(rows: SessionCommand[], seen: Set<string>) {
     } catch {
       continue;
     }
-    for (const name of names) {
-      const file = path.join(root.dir, name, "SKILL.md");
-      if (file.includes(`${path.sep}runtime${path.sep}`)) continue;
-      let text = "";
-      try {
-        text = await readFile(/* turbopackIgnore: true */ file, "utf8");
-      } catch {
-        continue;
-      }
-      const front = frontmatter(text);
-      if (/^user-invocable:\s*false\s*$/m.test(front)) continue;
-      const skillName = field(front, "name") || name;
-      push(rows, seen, {
-        name: skillName,
-        description: field(front, "description"),
-        hint: field(front, "argument-hint"),
-        source: root.source,
-        path: file,
-      });
-    }
+    await Promise.all(
+      names.map(async (name) => {
+        const file = path.join(root.dir, name, "SKILL.md");
+        if (file.includes(`${path.sep}runtime${path.sep}`)) return;
+        let text = "";
+        try {
+          text = await readFile(/* turbopackIgnore: true */ file, "utf8");
+        } catch {
+          return;
+        }
+        const front = frontmatter(text);
+        if (/^user-invocable:\s*false\s*$/m.test(front)) return;
+        const skillName = field(front, "name") || name;
+        push(rows, seen, {
+          name: skillName,
+          description: field(front, "description"),
+          hint: field(front, "argument-hint"),
+          source: root.source,
+          path: file,
+        });
+      }),
+    );
   }
 }
 
@@ -102,39 +94,48 @@ async function readCommands(rows: SessionCommand[], seen: Set<string>) {
     } catch {
       continue;
     }
-    for (const fileName of names) {
-      if (!fileName.endsWith(".md") || fileName.toLowerCase() === "readme.md") continue;
-      const file = path.join(/* turbopackIgnore: true */ dir, fileName);
-      let text = "";
-      try {
-        text = await readFile(/* turbopackIgnore: true */ file, "utf8");
-      } catch {
-        continue;
-      }
-      const front = frontmatter(text);
-      if (front && /^user-invocable:\s*false\s*$/m.test(front)) continue;
-      const stem = fileName.slice(0, -3);
-      const description =
-        field(front, "description") ||
-        text
-          .split("\n")
-          .map((line) => line.trim())
-          .find((line) => line.length > 0 && !line.startsWith("---") && !line.startsWith("#")) ||
-        "";
-      push(rows, seen, {
-        name: field(front, "name") || stem,
-        description,
-        hint: field(front, "argument-hint"),
-        source: "cursor",
-        path: file,
-      });
-    }
+    await Promise.all(
+      names.map(async (fileName) => {
+        if (!fileName.endsWith(".md") || fileName.toLowerCase() === "readme.md") return;
+        const file = path.join(/* turbopackIgnore: true */ dir, fileName);
+        let text = "";
+        try {
+          text = await readFile(/* turbopackIgnore: true */ file, "utf8");
+        } catch {
+          return;
+        }
+        const front = frontmatter(text);
+        if (front && /^user-invocable:\s*false\s*$/m.test(front)) return;
+        const stem = fileName.slice(0, -3);
+        const description =
+          field(front, "description") ||
+          text
+            .split("\n")
+            .map((line) => line.trim())
+            .find((line) => line.length > 0 && !line.startsWith("---") && !line.startsWith("#")) ||
+          "";
+        push(rows, seen, {
+          name: field(front, "name") || stem,
+          description,
+          hint: field(front, "argument-hint"),
+          source: "cursor",
+          path: file,
+        });
+      }),
+    );
   }
 }
 
-const DOC = "/root/.grok/docs/user-guide/04-slash-commands.md";
+const DOC = path.join(
+  process.env.HOME || process.env.USERPROFILE || "",
+  ".grok",
+  "docs",
+  "user-guide",
+  "04-slash-commands.md",
+);
 
 let cache: { at: number; rows: SessionCommand[] } | null = null;
+let inflight: Promise<SessionCommand[]> | null = null;
 
 async function readBuiltins(rows: SessionCommand[], seen: Set<string>) {
   let text = "";
@@ -179,13 +180,29 @@ function builtinSentence(body: string) {
 
 export async function readSlashCatalog(): Promise<SessionCommand[]> {
   if (cache && Date.now() - cache.at < 60_000) return cache.rows;
-  const rows: SessionCommand[] = [];
-  const seen = new Set<string>();
-  await readBuiltins(rows, seen);
-  await readSkills(rows, seen);
-  await readCommands(rows, seen);
-  cache = { at: Date.now(), rows };
-  return rows;
+  if (inflight) return inflight;
+  inflight = (async () => {
+    const builtinRows: SessionCommand[] = [];
+    const skillRows: SessionCommand[] = [];
+    const commandRows: SessionCommand[] = [];
+    await Promise.all([
+      readBuiltins(builtinRows, new Set()),
+      readSkills(skillRows, new Set()),
+      readCommands(commandRows, new Set()),
+    ]);
+    const rows: SessionCommand[] = [];
+    const seen = new Set<string>();
+    for (const row of [...builtinRows, ...skillRows, ...commandRows]) {
+      if (seen.has(row.name)) continue;
+      seen.add(row.name);
+      rows.push(row);
+    }
+    cache = { at: Date.now(), rows };
+    return rows;
+  })().finally(() => {
+    inflight = null;
+  });
+  return inflight;
 }
 
 export function skillPrompt(name: string, file: string, args: string) {

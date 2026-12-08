@@ -2,8 +2,9 @@ import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 
 import type { TranscriptMessage, TranscriptStep } from "@/lib/chat-record";
+import { phoneTranscriptsDir } from "@/lib/runtime-config";
 
-const DIR = "/root/.cursor-phone/transcripts";
+const DIR = phoneTranscriptsDir();
 
 function fileFor(id: string) {
   if (!/^[0-9a-f-]{36}$/i.test(id)) return null;

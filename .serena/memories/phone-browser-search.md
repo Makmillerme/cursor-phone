@@ -1,9 +1,14 @@
-# Browser search, back, and pull to refresh
+# Browser search (updated 2026-12-07)
 
-DuckDuckGo's own HTML page was shown inside the frame and often answered with a captcha, so the address bar looked broken. Search no longer loads that page. `GET /api/search?q=` reads DuckDuckGo Lite, then the HTML endpoint, and returns up to 10 `{title,url}` rows. The browser tab renders that list itself.
+## Reality
+- Google HTML cannot be scraped server-side (JS-only shell). Google iframe embed=false.
+- DuckDuckGo Lite often returns captcha.
+- In-app browser is still HTML proxy / selective direct iframe — not full Chromium.
 
-A word in the address bar runs that search. A URL opens through `/api/frame`. Each tab keeps a visit stack. The back button walks it. Pulling down from the top reloads the search or the open page. Links in a framed page post `cursor-phone-browse` to the parent, so they join the same stack.
+## Current search stack (`web/lib/web-search.ts`)
+1. Google Custom Search if `GOOGLE_API_KEY` + `GOOGLE_CSE_ID`
+2. Serper Google if `SERPER_API_KEY`
+3. Bing HTML parse (default working path)
+4. DuckDuckGo HTML fallback
 
-Shadcn has no browser block. Third-party Web Preview is an iframe chrome and does not remove captchas or run sites that need JavaScript. This environment has no Chromium, so the frame still shows fetched HTML only.
-
-Refresh the phone. Pid is in `/root/.cursor-phone/web.pid`.
+UI shows source label + snippets. See `web/.env.example`.

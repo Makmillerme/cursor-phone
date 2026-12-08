@@ -2,10 +2,18 @@ import net from "node:net";
 
 import { Agent, fetch as loadUrl } from "undici";
 
-import { framePath, rewriteCss, rewriteHtml, rewriteSvg, targetFromProxyUrl, youtubeEmbed } from "@/lib/frame-path";
+import {
+  framePath,
+  isBlockedProxyHost,
+  rewriteCss,
+  rewriteHtml,
+  rewriteSvg,
+  targetFromProxyUrl,
+  youtubeEmbed,
+} from "@/lib/frame-path";
 
 const UA =
-  "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const TEXT_LIMIT = 8_000_000;
 const BODY_LIMIT = 8_000_000;
@@ -52,6 +60,52 @@ function fail(message: string, status = 502) {
   });
 }
 
+function isChallenge(status: number, headers: Headers, body: string) {
+  const mitigated = headers.get("cf-mitigated")?.toLowerCase() ?? "";
+  if (mitigated.includes("challenge")) return true;
+  if (status !== 403 && status !== 503) return false;
+  const title = (body.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1] ?? "").trim();
+  if (/just a moment|attention required|security (check|verification)|cf-browser-verification/i.test(title)) {
+    return true;
+  }
+  return /challenge-platform|cf-browser-verification|cdn-cgi\/challenge|__cf_chl/i.test(body);
+}
+
+function blocked(target: URL) {
+  const href = JSON.stringify(target.toString()).replace(/</g, "\\u003c");
+  const host = JSON.stringify(target.hostname).replace(/</g, "\\u003c");
+  const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#171717;color:#ececec;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;padding:24px}
+.card{max-width:28rem;display:flex;flex-direction:column;gap:12px}
+h1{font-size:16px;margin:0;font-weight:600}
+p{margin:0;font-size:13px;line-height:1.45;color:#a3a3a3}
+a.btn,button{appearance:none;border:1px solid #404040;background:#262626;color:#fff;border-radius:10px;padding:10px 14px;font:inherit;text-decoration:none;text-align:center;cursor:pointer}
+a.btn.primary{background:#f5f5f5;color:#111;border-color:#f5f5f5}
+a.btn:hover,button:hover{filter:brightness(1.08)}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+</style></head><body><div class="card">
+<h1>Потрібна перевірка браузера</h1>
+<p><span id="host"></span> показує Cloudflare challenge. HTML-проксі не вміє її пройти — відкрий у системному браузері.</p>
+<div class="row">
+<a class="btn primary" id="open" target="_blank" rel="noopener noreferrer">Відкрити зовні</a>
+<button type="button" id="retry">Спробувати ще</button>
+</div>
+</div>
+<script>
+var url=${href};
+var host=${host};
+document.getElementById("host").textContent=host;
+document.getElementById("open").href=url;
+document.getElementById("retry").onclick=function(){location.reload();};
+try{parent.postMessage({type:"cursor-phone-blocked",url:url,reason:"bot-challenge"},location.origin);}catch(e){}
+</script></body></html>`;
+  return new Response(html, {
+    status: 200,
+    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+
 function kindOf(type: string) {
   const value = type.toLowerCase();
   if (value.includes("text/html") || value.includes("application/xhtml")) return "html";
@@ -86,11 +140,22 @@ async function render(request: Request) {
   }
   const handed = handoff(target);
   if (handed) return handed;
+  if (isBlockedProxyHost(target.hostname)) {
+    return new Response(null, { status: 204, headers: { "cache-control": "private, max-age=3600" } });
+  }
 
   const headers = new Headers();
   headers.set("user-agent", UA);
-  headers.set("accept", request.headers.get("accept") || "*/*");
-  headers.set("accept-language", request.headers.get("accept-language") || "uk,en;q=0.8");
+  headers.set("accept", request.headers.get("accept") || "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+  headers.set("accept-language", request.headers.get("accept-language") || "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7");
+  headers.set("sec-ch-ua", '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"');
+  headers.set("sec-ch-ua-mobile", "?0");
+  headers.set("sec-ch-ua-platform", '"Windows"');
+  headers.set("sec-fetch-dest", "document");
+  headers.set("sec-fetch-mode", "navigate");
+  headers.set("sec-fetch-site", "none");
+  headers.set("sec-fetch-user", "?1");
+  headers.set("upgrade-insecure-requests", "1");
   headers.set("referer", `${target.origin}/`);
   const range = request.headers.get("range");
   if (range) headers.set("range", range);
@@ -144,6 +209,11 @@ async function render(request: Request) {
 
   const type = upstream.headers.get("content-type") ?? "";
   const kind = kindOf(type);
+  const challenged = upstream.headers.get("cf-mitigated")?.toLowerCase().includes("challenge") ?? false;
+  if (challenged && kind !== "html") {
+    await upstream.body?.cancel().catch(() => undefined);
+    return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+  }
   if (!kind || method === "HEAD") {
     return new Response(upstream.body, { status: upstream.status, headers: passHeaders(upstream) });
   }
@@ -153,6 +223,9 @@ async function render(request: Request) {
     return new Response(upstream.body, { status: upstream.status, headers: passHeaders(upstream) });
   }
   const text = await upstream.text();
+  if (kind === "html" && isChallenge(upstream.status, upstream.headers, text)) {
+    return blocked(target);
+  }
   const page = upstream.url || target.toString();
   const source = text.slice(0, TEXT_LIMIT);
   const rewritten = kind === "css" ? rewriteCss(source, page) : kind === "svg" ? rewriteSvg(source, page) : rewriteHtml(source, page);

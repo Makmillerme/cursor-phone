@@ -1,12 +1,18 @@
 import { spawn } from "node:child_process";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 
-const DIR = "/root/.cursor-phone";
-const URL_FILE = `${DIR}/serena-dashboard.url`;
-const ERR_FILE = `${DIR}/serena-dashboard.err`;
-const PID_FILE = `${DIR}/serena-dashboard.pid`;
-const PY = "/root/.local/share/uv/tools/serena-agent/bin/python";
-const SCRIPT = "/root/cursor-phone/web/scripts/serena-dashboard.py";
+import { publishBrowser } from "@/lib/browser-hub";
+import { phoneBrowserEnv } from "@/lib/phone-browser-env";
+import { localServerUrls } from "@/lib/local-url";
+import { getActiveWorkspace, projectRoot, serenaDashboardScript, serenaPython, stateDir } from "@/lib/runtime-config";
+
+const DIR = stateDir();
+const URL_FILE = path.join(DIR, "serena-dashboard.url");
+const ERR_FILE = path.join(DIR, "serena-dashboard.err");
+const PID_FILE = path.join(DIR, "serena-dashboard.pid");
+const PY = serenaPython();
+const SCRIPT = serenaDashboardScript();
 
 function running(pid: number) {
   try {
@@ -59,7 +65,13 @@ async function ensure() {
       const child = spawn(PY, [SCRIPT], {
         detached: true,
         stdio: "ignore",
-        env: { ...process.env, SERENA_USAGE_REPORTING: "false" },
+        env: {
+          ...process.env,
+          ...phoneBrowserEnv(),
+          SERENA_USAGE_REPORTING: "false",
+          CURSOR_PHONE_STATE: DIR,
+          CURSOR_PHONE_PROJECT: getActiveWorkspace() || projectRoot(),
+        },
       });
       child.unref();
       if (child.pid) await writeFile(PID_FILE, String(child.pid));
@@ -80,7 +92,11 @@ export async function POST() {
 
   for (let attempt = 0; attempt < 40; attempt += 1) {
     const ready = await readReady();
-    if (ready && "url" in ready) return Response.json({ url: ready.url });
+    if (ready && "url" in ready) {
+      const url = localServerUrls(ready.url)[0] || ready.url;
+      publishBrowser({ url, reveal: true });
+      return Response.json({ url });
+    }
     if (ready && "error" in ready) return Response.json({ error: ready.error }, { status: 500 });
     await sleep(500);
   }
