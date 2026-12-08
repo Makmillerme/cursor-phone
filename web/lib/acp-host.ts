@@ -4,14 +4,16 @@ import { createInterface } from "node:readline";
 import { spawnScript } from "@/lib/spawn-script";
 
 import { integrationEnv } from "@/lib/integrations";
+import { startDashboardWatch } from "@/lib/dashboard-watch";
 import { phoneBrowserEnv } from "@/lib/phone-browser-env";
 import { ensurePhoneMcp } from "@/lib/cursor-mcp-config";
+import { readPhoneSettings } from "@/lib/phone-settings";
 import { PHONE_RULES } from "@/lib/phone-pty-context";
 import { mirrorShell } from "@/lib/agent-shell-mirror";
 import { ensureAgentShell } from "@/lib/pty-hub";
 import { agentBin, requireWorkspace, stateDir } from "@/lib/runtime-config";
 import { remoteCdCommand, sshArgs } from "@/lib/ssh";
-import { requireWorkspaceTarget } from "@/lib/workspace-target";
+import { requireWorkspaceTarget, targetKey } from "@/lib/workspace-target";
 
 type Json = Record<string, unknown>;
 
@@ -31,6 +33,7 @@ type Host = {
   dead: boolean;
   promptId: number | null;
   wire: number;
+  workspaceKey: string;
 };
 
 export type AcpClientHandler = (id: number, method: string, params: Json) => Promise<void>;
@@ -55,7 +58,11 @@ function host(): Host {
       dead: false,
       promptId: null,
       wire: 0,
+      workspaceKey: "",
     };
+  }
+  if (typeof globalHost.cursorPhoneAcpHost.workspaceKey !== "string") {
+    globalHost.cursorPhoneAcpHost.workspaceKey = "";
   }
   return globalHost.cursorPhoneAcpHost;
 }
@@ -67,11 +74,18 @@ export function bindAcpHandlers(client: AcpClientHandler, update: AcpUpdateHandl
 
 export function sessionParams(): Json {
   ensurePhoneMcp();
-  return {
+  const settings = readPhoneSettings();
+  const params: Json = {
     cwd: requireWorkspace(),
     mcpServers: [],
-    _meta: { yoloMode: true, rules: PHONE_RULES },
+    _meta: {
+      yoloMode: settings.yoloMode,
+      rules: PHONE_RULES,
+      sandbox: settings.sandbox,
+    },
   };
+  if (settings.worktree) params._meta = { ...(params._meta as Json), worktree: true };
+  return params;
 }
 
 export function markMcpBound() {
@@ -157,6 +171,7 @@ async function startHost() {
   slot.dead = false;
   const target = requireWorkspaceTarget();
   const cwd = requireWorkspace();
+  slot.workspaceKey = targetKey(target);
   let proc: ChildProcessWithoutNullStreams;
   if (target.kind === "ssh") {
     const remote = remoteCdCommand(target.cwd, "exec agent acp");
@@ -174,6 +189,7 @@ async function startHost() {
         ...process.env,
         ...integrationEnv(),
         ...phoneBrowserEnv(),
+        CURSOR_MOBILE_STATE: stateDir(),
         CURSOR_PHONE_STATE: stateDir(),
       },
       stdio: ["pipe", "pipe", "pipe"],
@@ -200,7 +216,7 @@ async function startHost() {
       fs: { readTextFile: true, writeTextFile: true },
       terminal: true,
     },
-    clientInfo: { name: "cursor-phone", version: "0.1.0" },
+    clientInfo: { name: "cursor-mobile", version: "0.1.0" },
   });
   try {
     await hostRequest("authenticate", { methodId: "cursor_login" });
@@ -209,11 +225,17 @@ async function startHost() {
     throw new Error(`Cursor CLI не залогінений. Запусти agent login. ${message}`.slice(0, 400));
   }
   ensureAgentShell();
+  startDashboardWatch();
 }
 
 export async function ensureHost() {
   const slot = host();
+  const target = requireWorkspaceTarget();
+  const key = targetKey(target);
   if (slot.proc && !slot.dead && slot.wire !== ACP_WIRE) {
+    killHost();
+  }
+  if (slot.proc && !slot.dead && slot.workspaceKey && slot.workspaceKey !== key) {
     killHost();
   }
   if (slot.proc && !slot.dead) {
@@ -285,6 +307,7 @@ export function killHost() {
   slot.starting = null;
   slot.mcpBound = false;
   slot.dead = true;
+  slot.workspaceKey = "";
   const error = new Error("Агент зупинений");
   for (const waiter of slot.pending.values()) waiter.reject(error);
   slot.pending.clear();

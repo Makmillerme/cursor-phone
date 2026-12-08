@@ -4,7 +4,7 @@ import type { PromptFile } from "@/lib/prompt-files";
 import { readSlashCatalog, skillPrompt } from "@/lib/slash-catalog";
 import { appendMessages } from "@/lib/transcript";
 
-const MAX_ATTACHMENTS = 4;
+const MAX_ATTACHMENTS = 5;
 const MAX_IMAGE_DATA = 2_000_000;
 const MAX_FILE_DATA = 5_600_000;
 const IMAGE_MIME = /^image\/(jpeg|png|webp|gif)$/;
@@ -23,7 +23,7 @@ function fileName(value: unknown) {
 function readAttachments(value: unknown): { images: PromptImage[]; files: PromptFile[] } {
   if (value == null) return { images: [], files: [] };
   if (!Array.isArray(value)) throw new Error("Файли передані у неправильному вигляді");
-  if (value.length > MAX_ATTACHMENTS) throw new Error("Можна додати щонайбільше 4 файли");
+  if (value.length > MAX_ATTACHMENTS) throw new Error("Можна додати щонайбільше 5 файлів");
   const images: PromptImage[] = [];
   const files: PromptFile[] = [];
   for (const item of value) {
@@ -51,6 +51,7 @@ export async function POST(request: Request) {
   let files: PromptFile[] = [];
   let config: Record<string, string> | undefined;
   let skill = "";
+  let turnId = "";
   try {
     const body = (await request.json()) as {
       text?: unknown;
@@ -59,8 +60,13 @@ export async function POST(request: Request) {
       images?: unknown;
       config?: unknown;
       skill?: unknown;
+      turnId?: unknown;
     };
     skill = typeof body.skill === "string" ? body.skill.trim() : "";
+    turnId =
+      typeof body.turnId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(body.turnId.trim())
+        ? body.turnId.trim()
+        : "";
     text = typeof body.text === "string" ? body.text.trim() : "";
     threadId =
       typeof body.threadId === "string" && body.threadId.trim().length > 0
@@ -154,7 +160,10 @@ export async function POST(request: Request) {
         await session.ready();
         threadId = session.currentId();
         publish({ type: "session", id: session.currentId(), forked: session.wasForked() });
-        await session.prompt({ text: agentText, images, files, modeId, config }, publish);
+        await session.prompt(
+          { text: agentText, images, files, modeId, config, ...(turnId ? { turnId } : {}) },
+          publish,
+        );
       } catch (error) {
         const message = error instanceof Error ? error.message : "Невідома помилка";
         if (!/cancel/i.test(message) && !request.signal.aborted) send({ type: "error", message });
@@ -168,6 +177,7 @@ export async function POST(request: Request) {
               text: assistant.text,
               thought: assistant.thought,
               steps: [...assistant.steps.values()],
+              ...(turnId ? { turnId } : {}),
             },
           ]).catch(() => undefined);
         }

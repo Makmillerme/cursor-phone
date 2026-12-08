@@ -82,7 +82,10 @@ export function ThreadSheet({ onLoggedOut }: { onLoggedOut?: () => void }) {
         cache: "no-store",
       });
       const body = (await response.json()) as { thread?: Thread; error?: string };
-      const full = body.thread ?? thread;
+      if (!response.ok || !body.thread) {
+        throw new Error(body.error || t("threads.errorLoad"));
+      }
+      const full = body.thread;
       openThread(full.id, full.prompts, (full.messages as TranscriptMessage[] | undefined) ?? []);
       setOpen(false);
     } catch (error) {
@@ -94,9 +97,12 @@ export function ThreadSheet({ onLoggedOut }: { onLoggedOut?: () => void }) {
 
   async function remove(thread: CachedThread) {
     if (!window.confirm(t("threads.deleteConfirm"))) return;
+    const wasActive = thread.id === activeId;
     forgetThread(thread.id);
     try {
       await removeThread(thread.id);
+      void loadThreads(true).catch(() => undefined);
+      if (wasActive) setOpen(false);
     } catch (error) {
       restoreThread(thread.id);
       void loadThreads(true).catch(() => undefined);
@@ -158,7 +164,7 @@ export function ThreadSheet({ onLoggedOut }: { onLoggedOut?: () => void }) {
                       thread.id === activeId ? "bg-muted" : "hover:bg-muted/60"
                     }`}
                   >
-                    <span className="line-clamp-2 font-mono text-sm leading-5">
+                    <span className="line-clamp-2 text-sm leading-5">
                       {thread.title === "Новий тред" || thread.title === "New thread"
                         ? t("threads.new")
                         : thread.title}

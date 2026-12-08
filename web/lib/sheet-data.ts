@@ -20,7 +20,14 @@ export type SettingsPayload = {
   version: string | null;
   label: string | null;
   planUrl: string;
-  settings: { hiddenModels: string[]; compactComposer: boolean; locale?: string };
+  settings: {
+    hiddenModels: string[];
+    compactComposer: boolean;
+    locale?: string;
+    yoloMode?: boolean;
+    sandbox?: boolean;
+    worktree?: boolean;
+  };
 };
 
 export type CatalogSnap = {
@@ -32,7 +39,7 @@ export type CatalogSnap = {
 export type GithubSnap = { connected: boolean; user: string | null };
 
 const THREAD_FRESH_MS = 12_000;
-const DIR_FRESH_MS = 8_000;
+const DIR_FRESH_MS = 2_000;
 const SETTINGS_FRESH_MS = 15_000;
 const CATALOG_FRESH_MS = 60_000;
 const INTEGRATIONS_FRESH_MS = 20_000;
@@ -165,10 +172,13 @@ export async function loadDir(relativePath: string, force = false) {
   const cached = dirs.get(relativePath);
   const at = dirAt.get(relativePath) ?? 0;
   if (!force && cached && Date.now() - at < DIR_FRESH_MS) return cached;
-  const pending = dirInflight.get(relativePath);
-  if (pending) return pending;
+  if (!force) {
+    const pending = dirInflight.get(relativePath);
+    if (pending) return pending;
+  }
   const run = (async () => {
-    const response = await fetch(`/api/files?path=${encodeURIComponent(relativePath)}`);
+    const query = `path=${encodeURIComponent(relativePath)}${force ? "&fresh=1" : ""}`;
+    const response = await fetch(`/api/files?${query}`, { cache: "no-store" });
     const body = (await response.json()) as CachedDirectory & { error?: string };
     if (!response.ok) throw new Error(body.error || "files");
     dirs.set(relativePath, body);
@@ -180,8 +190,14 @@ export async function loadDir(relativePath: string, force = false) {
   try {
     return await run;
   } finally {
-    dirInflight.delete(relativePath);
+    if (dirInflight.get(relativePath) === run) dirInflight.delete(relativePath);
   }
+}
+
+export async function refreshCachedDirs() {
+  const paths = new Set(dirs.keys());
+  paths.add("");
+  await Promise.all([...paths].map((path) => loadDir(path, true).catch(() => undefined)));
 }
 
 function rememberSettings(body: SettingsPayload) {
@@ -273,6 +289,28 @@ export function forgetThread(id: string) {
 
 export function restoreThread(id: string) {
   hiddenThreadIds.delete(id);
+}
+
+export function upsertThread(thread: CachedThread) {
+  hiddenThreadIds.delete(thread.id);
+  const rest = threads.filter((item) => item.id !== thread.id);
+  patchThreads([thread, ...rest]);
+}
+
+export function renameCachedThread(from: string, to: string) {
+  if (!from || !to || from === to) return;
+  hiddenThreadIds.delete(to);
+  if (hiddenThreadIds.has(from)) {
+    hiddenThreadIds.delete(from);
+    hiddenThreadIds.add(to);
+  }
+  const source = threads.find((thread) => thread.id === from);
+  const rest = threads.filter((thread) => thread.id !== from && thread.id !== to);
+  if (!source) {
+    patchThreads(rest);
+    return;
+  }
+  patchThreads([{ ...source, id: to }, ...rest]);
 }
 
 export function patchThreads(next: CachedThread[]) {

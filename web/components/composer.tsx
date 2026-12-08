@@ -1,7 +1,15 @@
 "use client";
 
-import { ChevronDownIcon, FileIcon, PaperclipIcon, SquareIcon, XIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  FileIcon,
+  PaperclipIcon,
+  SquareIcon,
+  TerminalIcon,
+  XIcon,
+} from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { cn } from "cn";
 
 import { useI18n } from "@/components/i18n-provider";
 import { Badge } from "@/components/ui/badge";
@@ -96,7 +104,17 @@ type ComposerProps = {
   onConfig: (id: string, value: string) => void;
   onCommand: (name: string | null) => void;
   spellCheck?: boolean;
+  compact?: boolean;
 };
+
+function activeSlashToken(value: string, caret: number) {
+  const left = value.slice(0, Math.max(0, Math.min(caret, value.length)));
+  const match = left.match(/(^|[\s\n])\/([A-Za-z0-9_.:-]{0,64})$/);
+  if (!match) return null;
+  const name = match[2] ?? "";
+  const start = left.length - name.length - 1;
+  return { start, end: caret, query: name, leading: start === 0 };
+}
 
 function choiceName(options: ComposerChoice[] | undefined, value: string | undefined) {
   if (!value) return "";
@@ -140,6 +158,7 @@ export function Composer({
   onConfig,
   onCommand,
   spellCheck = true,
+  compact = false,
 }: ComposerProps) {
   const { t } = useI18n();
   const fieldRef = useRef<HTMLTextAreaElement>(null);
@@ -147,6 +166,8 @@ export function Composer({
   const [modeOpen, setModeOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [effortOpen, setEffortOpen] = useState(false);
+  const [caret, setCaret] = useState(0);
+  const [menuDismissed, setMenuDismissed] = useState(false);
   const mode = modes.find((item) => item.id === modeId);
   const modelOption = configs.find((item) => item.id === "model");
   const effortOption = configs.find((item) => item.id === "reasoning_effort");
@@ -160,18 +181,26 @@ export function Composer({
     (values.model && modelChoices.some((item) => item.value === values.model)
       ? values.model
       : modelChoices[0]?.value) ?? "";
+  // Auto picks model + thinking itself; edit-composer can still hold stale effort configs.
+  const effortAllowed = modelValue !== "auto" && modelValue !== "default";
   const effortValue = values.reasoning_effort ?? effortOption?.options[0]?.value ?? "";
   const modelInfo = models.find((item) => item.id === modelValue);
   const modelName = choiceName(modelChoices, modelValue) || t("composer.model");
   const effortName = effortLabel(effortValue, t) || choiceName(effortOption?.options, effortValue);
   const modelLabel = modelName;
-  const slash = value.startsWith("/") && !value.includes(" ") && !value.includes("\n");
-  const token = value.match(/^\/([A-Za-z0-9_.:-]{1,64})(?=$|[\s\n])/)?.[1] ?? "";
-  const query = (slash ? value.slice(1) : token).toLowerCase();
-  const hits = commands.filter((item) => item.name === token);
+  const slashAt = activeSlashToken(value, caret);
+  const leadingMatch = value.match(/^\/([A-Za-z0-9_.:-]{1,64})(?=$|[\s\n])/);
+  const leadingToken = leadingMatch?.[1] ?? "";
+  const leadingHits = commands.filter((item) => item.name === leadingToken);
   const current = commands.find((item) => (item.id || `${item.source || "session"}:${item.name}`) === command) ?? null;
-  const recognized = current && current.name === token ? current : hits.length === 1 ? hits[0] : null;
-  const showMenu = value.startsWith("/") && (slash || hits.length > 1);
+  const recognized =
+    current && current.name === leadingToken
+      ? current
+      : leadingHits.length === 1
+        ? leadingHits[0]
+        : null;
+  const query = (slashAt?.query ?? "").toLowerCase();
+  const showMenu = Boolean(slashAt) && !menuDismissed;
   const matches = showMenu
     ? commands
         .filter((item) => {
@@ -183,13 +212,43 @@ export function Composer({
         .sort((left, right) => rank(left, query) - rank(right, query) || left.name.localeCompare(right.name))
     : [];
 
+  function syncCaret(next = fieldRef.current?.selectionStart ?? value.length) {
+    setCaret(next);
+  }
+
+  function applySlashPick(item: ComposerCommand) {
+    const token = slashAt ?? activeSlashToken(value, fieldRef.current?.selectionStart ?? value.length);
+    if (!token) {
+      onChange(`/${item.name} `);
+      onCommand(item.id || `${item.source || "session"}:${item.name}`);
+      return;
+    }
+    const inserted = `/${item.name} `;
+    const next = `${value.slice(0, token.start)}${inserted}${value.slice(token.end)}`;
+    onChange(next);
+    if (token.leading) {
+      onCommand(item.id || `${item.source || "session"}:${item.name}`);
+    }
+    setMenuDismissed(false);
+    requestAnimationFrame(() => {
+      const pos = token.start + inserted.length;
+      fieldRef.current?.focus();
+      fieldRef.current?.setSelectionRange(pos, pos);
+      setCaret(pos);
+    });
+  }
+
   useLayoutEffect(() => {
     const field = fieldRef.current;
     if (!field) return;
     field.style.height = "0px";
-    const next = Math.min(field.scrollHeight, MAX_HEIGHT);
-    field.style.height = `${Math.max(next, 48)}px`;
-  }, [value]);
+    const next = Math.min(field.scrollHeight, compact ? 96 : MAX_HEIGHT);
+    field.style.height = `${Math.max(next, compact ? 40 : 48)}px`;
+  }, [value, compact]);
+
+  useEffect(() => {
+    setMenuDismissed(false);
+  }, [slashAt?.start, slashAt?.query]);
 
   useEffect(() => {
     const next = recognized ? recognized.id || `${recognized.source || "session"}:${recognized.name}` : null;
@@ -199,7 +258,12 @@ export function Composer({
 
   return (
     <form
-      className="composer flex min-w-0 flex-col gap-2 border-t bg-background px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+      className={cn(
+        "composer flex min-w-0 flex-col gap-2 bg-background",
+        compact
+          ? "rounded-2xl border px-2 py-2"
+          : "border-t px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]",
+      )}
       onSubmit={(event) => {
         event.preventDefault();
         const submitter = (event.nativeEvent as SubmitEvent).submitter;
@@ -217,11 +281,7 @@ export function Composer({
                 type="button"
                 variant="ghost"
                 className="h-auto min-h-11 min-w-0 justify-between gap-2 px-2 py-2"
-                onClick={() => {
-                  onChange(`/${item.name} `);
-                  onCommand(item.id || `${item.source || "session"}:${item.name}`);
-                  fieldRef.current?.focus();
-                }}
+                onClick={() => applySlashPick(item)}
               >
                 <span className="flex min-w-0 flex-col items-start gap-0.5 text-left">
                   <span className="font-mono text-sm">
@@ -245,19 +305,20 @@ export function Composer({
         </div>
       ) : null}
       {photos.length > 0 ? (
-        <div className="flex max-w-full gap-2 overflow-x-auto">
+        <div className="flex max-w-full flex-wrap gap-1.5">
           {photos.map((photo) => (
-            <div key={photo.id} className="flex shrink-0 items-center gap-1 rounded-lg border p-1">
+            <div
+              key={photo.id}
+              className="flex max-w-full shrink-0 items-center gap-1.5 rounded-md border border-border/60 bg-muted/40 px-1.5 py-1"
+            >
               {photo.src ? (
-                <img src={photo.src} alt={photo.name} className="h-12 w-12 rounded-md object-cover" />
+                <img src={photo.src} alt={photo.name} className="size-6 rounded object-cover" />
               ) : (
-                <Badge variant="secondary" className="max-w-40 gap-1">
-                  <FileIcon />
-                  <span className="truncate">{photo.name}</span>
-                </Badge>
+                <FileIcon className="size-3.5 shrink-0 text-sky-400" />
               )}
-              <Button type="button" variant="ghost" size="icon-xs" onClick={() => onRemove(photo.id)}>
-                <XIcon />
+              <span className="max-w-36 truncate font-mono text-xs text-sky-300">{photo.name}</span>
+              <Button type="button" variant="ghost" size="icon-xs" className="size-5" onClick={() => onRemove(photo.id)}>
+                <XIcon className="size-3" />
                 <span className="sr-only">{t("composer.removePhoto")}</span>
               </Button>
             </div>
@@ -265,13 +326,15 @@ export function Composer({
         </div>
       ) : null}
       {recognized ? (
-        <Badge variant="secondary" className="max-w-full">
-          <span className="truncate">/{recognized.name}</span>
-          <span className="text-muted-foreground">{sourceLabel(recognized.source || "session", t)}</span>
+        <div className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-1.5 py-1">
+          <TerminalIcon className="size-3.5 shrink-0 text-amber-400" />
+          <span className="truncate font-mono text-xs text-amber-300">/{recognized.name}</span>
+          <span className="text-[10px] text-muted-foreground">{sourceLabel(recognized.source || "session", t)}</span>
           <Button
             type="button"
             variant="ghost"
             size="icon-xs"
+            className="size-5"
             onClick={() => {
               if (value.startsWith(`/${recognized.name}`)) {
                 onChange(value.slice(recognized.name.length + 1).replace(/^\s/, ""));
@@ -279,22 +342,67 @@ export function Composer({
               onCommand(null);
             }}
           >
-            <XIcon />
+            <XIcon className="size-3" />
             <span className="sr-only">{t("composer.removeCommand")}</span>
           </Button>
-        </Badge>
+        </div>
       ) : null}
       <Textarea
         ref={fieldRef}
         value={value}
-        enterKeyHint="enter"
-        onChange={(event) => onChange(event.target.value)}
+        enterKeyHint="send"
+        onChange={(event) => {
+          onChange(event.target.value);
+          syncCaret(event.target.selectionStart);
+        }}
+        onSelect={(event) => syncCaret(event.currentTarget.selectionStart)}
+        onClick={(event) => syncCaret(event.currentTarget.selectionStart)}
+        onKeyUp={(event) => syncCaret(event.currentTarget.selectionStart)}
+        onBlur={() => setMenuDismissed(true)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && showMenu) {
+            event.preventDefault();
+            setMenuDismissed(true);
+            return;
+          }
+          if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+          event.preventDefault();
+          if (showMenu && matches.length > 0) {
+            applySlashPick(matches[0]);
+            return;
+          }
+          if (busy || !canSend) return;
+          onSubmit();
+        }}
+        onPaste={(event) => {
+          const clipboard = event.clipboardData;
+          if (!clipboard) return;
+          const files: File[] = [];
+          for (const item of clipboard.items) {
+            if (item.kind !== "file") continue;
+            const file = item.getAsFile();
+            if (file && file.size > 0) files.push(file);
+          }
+          if (files.length === 0) {
+            for (const file of clipboard.files) {
+              if (file.size > 0) files.push(file);
+            }
+          }
+          if (files.length === 0) return;
+          event.preventDefault();
+          const transfer = new DataTransfer();
+          for (const file of files) transfer.items.add(file);
+          onAttach(transfer.files);
+        }}
         placeholder={recognized?.hint || (recognized ? t("composer.commandArg") : placeholder)}
         rows={1}
         spellCheck={spellCheck}
         autoCapitalize={spellCheck ? undefined : "none"}
         autoCorrect={spellCheck ? undefined : "off"}
-        className="field-sizing-fixed max-h-32 min-h-12 w-full min-w-0 resize-none overflow-y-auto rounded-xl px-3 py-3 text-base leading-6"
+        className={cn(
+          "field-sizing-fixed w-full min-w-0 resize-none overflow-y-auto rounded-xl px-3 text-base leading-6",
+          compact ? "max-h-24 min-h-10 py-2" : "max-h-32 min-h-12 py-3",
+        )}
       />
       <div className="flex min-w-0 flex-wrap items-center gap-1">
         <Sheet
@@ -302,7 +410,7 @@ export function Composer({
           onOpenChange={setModeOpen}
         >
           <SheetTrigger asChild>
-            <Button type="button" variant="outline" className="h-11 shrink-0">
+            <Button type="button" variant="outline" className={cn("shrink-0", compact ? "h-8 px-2 text-xs" : "h-11")}>
               {mode?.label ?? t("mode.agent")}
               <ChevronDownIcon />
             </Button>
@@ -334,7 +442,7 @@ export function Composer({
           onOpenChange={setModelOpen}
         >
           <SheetTrigger asChild>
-            <Button type="button" variant="ghost" className="h-11 min-w-0 flex-1 justify-start px-2">
+            <Button type="button" variant="ghost" className={cn("min-w-0 flex-1 justify-start px-2", compact ? "h-8 text-xs" : "h-11")}>
               <span className="truncate">{modelLabel}</span>
               <ChevronDownIcon />
             </Button>
@@ -379,10 +487,10 @@ export function Composer({
             ) : null}
           </SheetContent>
         </Sheet>
-        {effortOption && effortOption.options.length > 0 ? (
+        {effortAllowed && effortOption && effortOption.options.length > 0 ? (
           <Sheet open={effortOpen} onOpenChange={setEffortOpen}>
             <SheetTrigger asChild>
-              <Button type="button" variant="outline" className="h-11 shrink-0 px-2">
+              <Button type="button" variant="outline" className={cn("shrink-0 px-2", compact ? "h-8 text-xs" : "h-11")}>
                 <span className="max-w-28 truncate">{effortName || t("composer.effort")}</span>
                 <ChevronDownIcon />
               </Button>
@@ -414,7 +522,7 @@ export function Composer({
           type="button"
           variant="outline"
           size="icon"
-          className="size-11 shrink-0"
+          className={cn("shrink-0", compact ? "size-8" : "size-11")}
           disabled={busy}
           onClick={() => fileRef.current?.click()}
         >
@@ -433,12 +541,12 @@ export function Composer({
           }}
         />
         {busy ? (
-          <Button type="button" size="icon" className="size-11 shrink-0" onClick={onStop}>
+          <Button type="button" size="icon" className={cn("shrink-0", compact ? "size-8" : "size-11")} onClick={onStop}>
             <SquareIcon className="size-4" />
             <span className="sr-only">{t("chat.stop")}</span>
           </Button>
         ) : (
-          <Button type="submit" data-send="true" size="icon" className="size-11 shrink-0" disabled={!canSend}>
+          <Button type="submit" data-send="true" size="icon" className={cn("shrink-0", compact ? "size-8" : "size-11")} disabled={!canSend}>
             {icon}
             <span className="sr-only">{label}</span>
           </Button>

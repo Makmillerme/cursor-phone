@@ -25,11 +25,13 @@ import {
 } from "@/lib/acp-host";
 import { readRemoteTextAbsolute, writeRemoteTextAbsolute } from "@/lib/remote-fs";
 import { cursorHome, requireWorkspace } from "@/lib/runtime-config";
+import { snapshotTurnPaths } from "@/lib/turn-checkpoints";
 import { mcpRosterText } from "@/lib/cursor-mcp-config";
 import { guiChangeContext } from "@/lib/phone-change-log";
 import { phonePromptText } from "@/lib/phone-pty-context";
+import { readPhoneSettings } from "@/lib/phone-settings";
 import { savePromptFiles, type PromptFile } from "@/lib/prompt-files";
-import { rememberThread } from "@/lib/threads";
+import { rememberThread, renameThread, touchThread } from "@/lib/threads";
 import { resolveWorkspace } from "@/lib/workspace";
 import { requireWorkspaceTarget } from "@/lib/workspace-target";
 
@@ -54,6 +56,25 @@ export type SessionModel = {
 
 export type { SessionCommand };
 
+export type AskOption = { id: string; label: string };
+export type AskQuestion = {
+  id: string;
+  prompt: string;
+  options: AskOption[];
+  allowMultiple?: boolean;
+};
+export type PlanTodo = {
+  id: string;
+  content: string;
+  status: "pending" | "in_progress" | "completed" | "cancelled" | string;
+};
+export type TaskRow = {
+  id: string;
+  description?: string;
+  status?: string;
+  prompt?: string;
+};
+
 export type ChatEvent =
   | { type: "session"; id: string; forked?: boolean }
   | {
@@ -74,7 +95,33 @@ export type ChatEvent =
       status?: string;
       paths: string[];
       urls?: string[];
+      diff?: string;
     }
+  | {
+      type: "ask";
+      requestId: number;
+      toolCallId: string;
+      title?: string;
+      questions: AskQuestion[];
+    }
+  | {
+      type: "plan";
+      requestId: number;
+      toolCallId: string;
+      name?: string;
+      overview?: string;
+      plan: string;
+      todos: PlanTodo[];
+    }
+  | {
+      type: "permission";
+      requestId: number;
+      title?: string;
+      options: { optionId: string; name?: string; kind?: string }[];
+    }
+  | { type: "todos"; todos: PlanTodo[]; merge?: boolean }
+  | { type: "task"; tasks: TaskRow[] }
+  | { type: "image"; description: string; src?: string; path?: string }
   | { type: "done" }
   | { type: "error"; message: string };
 
@@ -183,6 +230,7 @@ function rekeySession(from: string, to: string) {
   pool.sessions.delete(from);
   pool.sessions.set(to, session);
   if (pool.liveId === from) pool.liveId = to;
+  void renameThread(from, to).catch(() => undefined);
 }
 
 class AgentSession {
@@ -201,6 +249,7 @@ class AgentSession {
   private configValues: Record<string, string> = {};
   private toolSeq = 0;
   private forked = false;
+  private checkpointTurnId: string | null = null;
 
   constructor(
     private readonly resumeId: string | null,
@@ -269,13 +318,24 @@ class AgentSession {
   }
 
   async prompt(
-    input: { text: string; images: PromptImage[]; files?: PromptFile[]; modeId?: string; config?: Record<string, string> },
+    input: {
+      text: string;
+      images: PromptImage[];
+      files?: PromptFile[];
+      modeId?: string;
+      config?: Record<string, string>;
+      turnId?: string;
+    },
     onEvent: (event: ChatEvent) => void,
   ) {
     if (this.busy) {
       throw new Error("Агент ще відповідає на попереднє повідомлення");
     }
     this.busy = true;
+    this.checkpointTurnId =
+      typeof input.turnId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(input.turnId.trim())
+        ? input.turnId.trim()
+        : null;
     this.listeners.add(onEvent);
     try {
       await this.ensure();
@@ -348,6 +408,7 @@ class AgentSession {
     } finally {
       this.listeners.delete(onEvent);
       this.busy = false;
+      this.checkpointTurnId = null;
     }
   }
 
@@ -417,29 +478,61 @@ class AgentSession {
       const text = content?.text ?? "";
       if (text) this.emit({ type: "thought", text });
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update" || update.sessionUpdate === "tool_call_content_chunk") {
-      this.emit(this.readTool(update));
+      this.emit(this.readTool(update, update.sessionUpdate === "tool_call"));
     } else if (update.sessionUpdate === "current_mode_update") {
       const modeId = update.currentModeId;
       if (typeof modeId === "string" && modeId.length > 0) this.modeId = modeId;
     }
   }
 
-  private readTool(update: Json): ChatEvent {
-    const rawId = update.toolCallId;
-    const id = typeof rawId === "string" && rawId.length > 0 ? rawId : `tool-${this.toolSeq++}`;
+  private toolPaths(update: Json) {
     const locations = Array.isArray(update.locations) ? update.locations : [];
-    const paths = locations.flatMap((location) => {
+    const fromLocations = locations.flatMap((location) => {
       if (!location || typeof location !== "object") return [];
       const row = location as { path?: unknown; uri?: unknown };
       if (typeof row.path === "string" && row.path.length > 0) return [row.path];
       if (typeof row.uri === "string" && row.uri.length > 0) return [row.uri];
       return [];
     });
+    const found = [...fromLocations];
+    const raw = update.rawInput;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      for (const key of ["path", "file", "filePath", "target", "file_path"]) {
+        const value = (raw as Record<string, unknown>)[key];
+        if (typeof value === "string" && value.trim()) found.push(value.trim());
+      }
+    }
+    return [...new Set(found)];
+  }
+
+  private readTool(update: Json, initial = false): ChatEvent {
+    const rawId = update.toolCallId;
+    const id = typeof rawId === "string" && rawId.length > 0 ? rawId : `tool-${this.toolSeq++}`;
+    const paths = this.toolPaths(update);
     const event: Extract<ChatEvent, { type: "tool" }> = { type: "tool", id, paths };
     if (typeof update.title === "string" && update.title.length > 0) event.title = update.title;
     if (typeof update.kind === "string" && update.kind.length > 0) event.kind = update.kind;
     if (typeof update.status === "string" && update.status.length > 0) event.status = update.status;
     const kind = event.kind ?? "";
+    const status = event.status ?? "";
+    const early =
+      initial ||
+      !status ||
+      status === "pending" ||
+      status === "in_progress" ||
+      status === "running";
+    if (
+      this.checkpointTurnId &&
+      paths.length > 0 &&
+      early &&
+      kind !== "read" &&
+      kind !== "search" &&
+      kind !== "think"
+    ) {
+      const threadKey = this.phoneId || this.sessionId;
+      const turnId = this.checkpointTurnId;
+      void snapshotTurnPaths(threadKey, turnId, paths).catch(() => undefined);
+    }
     if (kind !== "read" && kind !== "search") {
       const urls = localServerUrls(
         textOf({
@@ -450,6 +543,10 @@ class AgentSession {
         }),
       );
       if (urls.length > 0) event.urls = urls;
+    }
+    const blob = textOf({ content: update.content, rawOutput: update.rawOutput });
+    if (/^diff --git |^@@ |^\+\+\+ |^--- /m.test(blob)) {
+      event.diff = blob.slice(0, 20000);
     }
     return event;
   }
@@ -550,14 +647,115 @@ class AgentSession {
   }
 
   async dispatchClient(id: number, method: string, params: Json) {
+    if (method === "cursor/ask_question") {
+      const questions = Array.isArray(params.questions)
+        ? (params.questions as AskQuestion[]).filter((q) => q && typeof q.id === "string")
+        : [];
+      this.emit({
+        type: "ask",
+        requestId: id,
+        toolCallId: typeof params.toolCallId === "string" ? params.toolCallId : "",
+        title: typeof params.title === "string" ? params.title : undefined,
+        questions,
+      });
+      return;
+    }
+
+    if (method === "cursor/create_plan") {
+      const todos = Array.isArray(params.todos) ? (params.todos as PlanTodo[]) : [];
+      this.emit({
+        type: "plan",
+        requestId: id,
+        toolCallId: typeof params.toolCallId === "string" ? params.toolCallId : "",
+        name: typeof params.name === "string" ? params.name : undefined,
+        overview: typeof params.overview === "string" ? params.overview : undefined,
+        plan: typeof params.plan === "string" ? params.plan : "",
+        todos,
+      });
+      return;
+    }
+
+    if (method === "cursor/update_todos") {
+      const todos = Array.isArray(params.todos) ? (params.todos as PlanTodo[]) : [];
+      this.emit({ type: "todos", todos, merge: Boolean(params.merge) });
+      hostRespond(id, { outcome: { outcome: "accepted", todos } });
+      return;
+    }
+
+    if (method === "cursor/task") {
+      const tasks: TaskRow[] = [];
+      if (Array.isArray(params.tasks)) {
+        for (const item of params.tasks) {
+          if (!item || typeof item !== "object") continue;
+          const row = item as TaskRow;
+          if (typeof row.id === "string") tasks.push(row);
+        }
+      } else if (typeof params.toolCallId === "string") {
+        tasks.push({
+          id: params.toolCallId,
+          description: typeof params.description === "string" ? params.description : undefined,
+          status: typeof params.status === "string" ? params.status : undefined,
+          prompt: typeof params.prompt === "string" ? params.prompt : undefined,
+        });
+      }
+      this.emit({ type: "task", tasks });
+      hostRespond(id, {});
+      return;
+    }
+
+    if (method === "cursor/generate_image") {
+      const description = typeof params.description === "string" ? params.description : "";
+      const filePath = typeof params.filePath === "string" ? params.filePath : undefined;
+      let src: string | undefined;
+      if (filePath) {
+        try {
+          const buf = await readFile(path.resolve(filePath));
+          const ext = path.extname(filePath).toLowerCase();
+          const mime =
+            ext === ".png"
+              ? "image/png"
+              : ext === ".webp"
+                ? "image/webp"
+                : ext === ".gif"
+                  ? "image/gif"
+                  : "image/jpeg";
+          src = `data:${mime};base64,${buf.toString("base64")}`;
+        } catch {
+          src = undefined;
+        }
+      }
+      this.emit({ type: "image", description, src, path: filePath });
+      hostRespond(id, {});
+      return;
+    }
+
     if (method === "session/request_permission") {
-      const options = params.options as { optionId?: string; kind?: string }[] | undefined;
-      const allow = options?.find((option) => option.kind?.startsWith("allow"));
-      hostRespond(id, {
-        outcome: {
-          outcome: "selected",
-          optionId: allow?.optionId ?? "allow-once",
-        },
+      const options = (params.options as { optionId?: string; name?: string; kind?: string }[] | undefined) ?? [];
+      const normalized = options
+        .filter((option) => typeof option.optionId === "string")
+        .map((option) => ({
+          optionId: option.optionId!,
+          name: option.name,
+          kind: option.kind,
+        }));
+      const yolo = readPhoneSettings().yoloMode;
+      if (yolo) {
+        const allow =
+          normalized.find((option) => option.kind?.startsWith("allow")) ??
+          normalized.find((option) => /allow/i.test(option.optionId));
+        hostRespond(id, {
+          outcome: {
+            outcome: "selected",
+            optionId: allow?.optionId ?? "allow-once",
+          },
+        });
+        return;
+      }
+      this.emit({
+        type: "permission",
+        requestId: id,
+        title: typeof params.title === "string" ? params.title : undefined,
+        options: normalized,
       });
       return;
     }
@@ -665,17 +863,26 @@ function getPool() {
   return globalPool.cursorPhoneAgentPool;
 }
 
-function ensureCapacity(pool: Pool) {
-  if (pool.sessions.size < MAX_SESSIONS) return;
+function evictIdleSessions(pool: Pool) {
   for (const [id, session] of pool.sessions) {
     if (session.isDead() || !session.isBusy()) {
       session.stop();
       pool.sessions.delete(id);
       if (pool.liveId === id) pool.liveId = null;
-      if (pool.sessions.size < MAX_SESSIONS) return;
     }
   }
+}
+
+function ensureCapacity(pool: Pool) {
+  if (pool.sessions.size < MAX_SESSIONS) return;
+  evictIdleSessions(pool);
+  if (pool.sessions.size < MAX_SESSIONS) return;
   throw new Error("Зараз уже три треди пишуть. Зачекай, поки один звільниться.");
+}
+
+export function respondClientRequest(requestId: number, result: Json) {
+  if (!Number.isFinite(requestId)) throw new Error("Невірний requestId");
+  hostRespond(requestId, result);
 }
 
 export async function interruptSession(threadId: string | null) {
@@ -712,11 +919,13 @@ export function dropSession(id: string) {
 
 export async function createThread() {
   const pool = getPool();
+  evictIdleSessions(pool);
   ensureCapacity(pool);
   const session = new AgentSession(null, true);
   const id = session.currentId();
   pool.sessions.set(id, session);
   bindPoolHandlers();
+  await touchThread(id).catch(() => undefined);
   void ensureHost().catch(() => undefined);
   return id;
 }

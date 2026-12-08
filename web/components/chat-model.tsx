@@ -6,8 +6,19 @@ import { toast } from "sonner";
 import { useI18n } from "@/components/i18n-provider";
 import { prepareAttachment, type PreparedPhoto } from "@/components/photos";
 import { openInBrowser } from "@/lib/browser-open";
+import { logClientError } from "@/lib/client-log";
+import {
+  appendText,
+  appendThought,
+  appendImageStep,
+  finalizeToolParts,
+  legacyFromParts,
+  partsFromLegacy,
+  upsertTool,
+  type AssistantPart,
+} from "@/lib/assistant-parts";
 import type { SessionCommand, TranscriptMessage } from "@/lib/chat-record";
-import { explicitPage, isMcpWebUi, isSameOriginUrl, localServerUrls } from "@/lib/local-url";
+import { explicitPage } from "@/lib/local-url";
 import type { Catalog } from "@/lib/model-catalog";
 import type { MessageKey } from "@/lib/i18n";
 import {
@@ -18,7 +29,14 @@ import {
   resolveVariantId,
   type ModelVariant,
 } from "@/lib/model-variant";
-import { loadSettings, loadThreads, peekSettings, subscribeSettings } from "@/lib/sheet-data";
+import {
+  loadSettings,
+  loadThreads,
+  peekSettings,
+  renameCachedThread,
+  subscribeSettings,
+  upsertThread,
+} from "@/lib/sheet-data";
 
 type Assistant = {
   id: string;
@@ -26,8 +44,31 @@ type Assistant = {
   text: string;
   thought: string;
   steps: ChatStep[];
+  parts: AssistantPart[];
   pending: boolean;
 };
+
+function withParts(message: Assistant, parts: AssistantPart[]): Assistant {
+  const legacy = legacyFromParts(parts);
+  return {
+    ...message,
+    parts,
+    text: legacy.text,
+    thought: legacy.thought,
+    steps: legacy.steps,
+  };
+}
+
+function patchAssistant(
+  messages: ChatMessage[],
+  assistantId: string,
+  update: (message: Assistant) => Assistant,
+): ChatMessage[] {
+  return messages.map((message) => {
+    if (message.id !== assistantId || message.role !== "assistant") return message;
+    return update(message);
+  });
+}
 
 type UserMessage = { id: string; role: "user"; text: string; images: string[]; files: string[] };
 
@@ -51,7 +92,31 @@ export type ChatStep = {
   status: string;
   paths: string[];
   urls?: string[];
+  diff?: string;
 };
+
+export type AcpAskPrompt = {
+  requestId: number;
+  title?: string;
+  questions: { id: string; prompt: string; options: { id: string; label: string }[]; allowMultiple?: boolean }[];
+};
+
+export type AcpPlanPrompt = {
+  requestId: number;
+  name?: string;
+  overview?: string;
+  plan: string;
+  todos: { id: string; content: string; status: string }[];
+};
+
+export type AcpPermissionPrompt = {
+  requestId: number;
+  title?: string;
+  options: { optionId: string; name?: string; kind?: string }[];
+};
+
+export type AcpTodo = { id: string; content: string; status: string };
+export type AcpTask = { id: string; description?: string; status?: string; prompt?: string };
 
 const FALLBACK_MODES: ChatMode[] = [
   { id: "agent", name: "Agent" },
@@ -97,7 +162,13 @@ type ChatEvent =
     }
   | { type: "text"; text: string }
   | { type: "thought"; text: string }
-  | { type: "tool"; id: string; title?: string; kind?: string; status?: string; paths: string[]; urls?: string[] }
+  | { type: "tool"; id: string; title?: string; kind?: string; status?: string; paths: string[]; urls?: string[]; diff?: string }
+  | { type: "ask"; requestId: number; toolCallId: string; title?: string; questions: AcpAskPrompt["questions"] }
+  | { type: "plan"; requestId: number; toolCallId: string; name?: string; overview?: string; plan: string; todos: AcpTodo[] }
+  | { type: "permission"; requestId: number; title?: string; options: AcpPermissionPrompt["options"] }
+  | { type: "todos"; todos: AcpTodo[]; merge?: boolean }
+  | { type: "task"; tasks: AcpTask[] }
+  | { type: "image"; description: string; src?: string; path?: string }
   | { type: "done" }
   | { type: "error"; message: string };
 
@@ -119,12 +190,25 @@ type ChatModel = {
   setMode: (id: string) => void;
   setCommand: (name: string | null) => void;
   setConfig: (id: string, value: string) => void;
+  /** Rebuild model/effort/fast picker for an isolated config (edit composer). */
+  pickConfig: (config: Record<string, string>) => {
+    configs: ChatConfig[];
+    models: ChatModelInfo[];
+    config: Record<string, string>;
+  };
   loadOptions: () => Promise<void>;
   addPhotos: (files: FileList) => void;
   removePhoto: (id: string) => void;
   insert: (path: string) => void;
   send: () => void;
   stop: () => void;
+  editAndResend: (messageId: string, input: {
+    text: string;
+    photos: PreparedPhoto[];
+    modeId: string;
+    config: Record<string, string>;
+    skill?: string;
+  }) => void;
   queue: QueuedPrompt[];
   sendNow: (id: string) => void;
   removeQueued: (id: string) => void;
@@ -132,6 +216,14 @@ type ChatModel = {
   createThread: () => Promise<void>;
   removeThread: (id: string) => Promise<void>;
   hydrateActive: () => Promise<void>;
+  askPrompt: AcpAskPrompt | null;
+  planPrompt: AcpPlanPrompt | null;
+  permissionPrompt: AcpPermissionPrompt | null;
+  todos: AcpTodo[];
+  tasks: AcpTask[];
+  clearAsk: () => void;
+  clearPlan: () => void;
+  clearPermission: () => void;
 };
 
 const LIVE = "live";
@@ -150,12 +242,13 @@ function pickerFromCatalog(
     (catalog.models.some((item) => item.id === parsed.family) ? parsed.family : "") ||
     (catalog.models.some((item) => item.id === raw) ? raw : "") ||
     catalog.model;
-  const effortOptions = catalog.efforts[family] ?? [];
+  const isAutoFamily = family === "auto" || family === "default";
+  const effortOptions = isAutoFamily ? [] : (catalog.efforts[family] ?? []);
   const requested = config.reasoning_effort || parsed.effort || "";
   const effort = effortOptions.some((item) => item.value === requested)
     ? requested
     : preferredEffort(effortOptions.map((item) => item.value));
-  const canFast = catalog.fastModels.includes(family);
+  const canFast = !isAutoFamily && catalog.fastModels.includes(family);
   const fast = canFast && (config.fast === "true" || (!config.fast && parsed.fast)) ? "true" : "false";
   const configs: ChatConfig[] = [
     {
@@ -262,12 +355,23 @@ function messageFrom(row: TranscriptMessage): ChatMessage {
   if (row.role === "user") {
     return { id: crypto.randomUUID(), role: "user", text: row.text, images: [], files: [] };
   }
+  const parts = finalizeToolParts(
+    partsFromLegacy({
+      text: row.text,
+      thought: row.thought,
+      steps: row.steps,
+      parts: row.parts,
+    }),
+    "completed",
+  );
+  const legacy = legacyFromParts(parts);
   return {
-    id: crypto.randomUUID(),
+    id: (typeof row.turnId === "string" && row.turnId) || crypto.randomUUID(),
     role: "assistant",
-    text: row.text,
-    thought: row.thought,
-    steps: row.steps,
+    text: legacy.text,
+    thought: legacy.thought,
+    steps: legacy.steps,
+    parts,
     pending: false,
   };
 }
@@ -293,14 +397,29 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
   const { t } = useI18n();
   const autoNewDone = useRef(false);
   const [activeId, setActiveId] = useState(LIVE);
+  const recentIdsRef = useRef<string[]>([]);
   const [threads, setThreads] = useState<Record<string, ThreadView>>({
     [LIVE]: emptyThread(),
   });
+  const [askPrompt, setAskPrompt] = useState<AcpAskPrompt | null>(null);
+  const [planPrompt, setPlanPrompt] = useState<AcpPlanPrompt | null>(null);
+  const [permissionPrompt, setPermissionPrompt] = useState<AcpPermissionPrompt | null>(null);
+  const [todos, setTodos] = useState<AcpTodo[]>([]);
+  const [tasks, setTasks] = useState<AcpTask[]>([]);
   const activeRef = useRef(LIVE);
   const busyRef = useRef(new Set<string>());
   const abortRef = useRef(new Map<string, AbortController>());
   const haltRef = useRef(new Set<string>());
   const jumpRef = useRef(new Map<string, QueuedPrompt>());
+  const pendingEditRef = useRef<{
+    origin: string;
+    messageId: string;
+    text: string;
+    photos: PreparedPhoto[];
+    modeId: string;
+    config: Record<string, string>;
+    skill?: string;
+  } | null>(null);
   const catalogRef = useRef<Catalog | null>(null);
   activeRef.current = activeId;
 
@@ -365,6 +484,28 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       const next = pickerFromCatalog(catalog, t, config);
       return { ...thread, config: next.config, configs: next.configs, models: next.models };
     });
+  }
+
+  function pickConfig(config: Record<string, string>) {
+    const catalog = catalogRef.current;
+    const thread = threads[activeRef.current] ?? emptyThread();
+    if (!catalog) {
+      return withVisibleModels(
+        thread.configs,
+        thread.models,
+        { ...thread.config, ...config },
+        hiddenModels,
+        [],
+      );
+    }
+    const next = pickerFromCatalog(catalog, t, config);
+    return withVisibleModels(
+      next.configs,
+      next.models,
+      next.config,
+      hiddenModels,
+      catalog.variants,
+    );
   }
 
   function withSetup(
@@ -440,7 +581,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
 
   function addPhotos(files: FileList) {
     const origin = activeRef.current;
-    const room = 4 - (threads[origin]?.photos.length ?? 0);
+    const room = 5 - (threads[origin]?.photos.length ?? 0);
     const picked = [...files].slice(0, Math.max(room, 0));
     if (files.length > picked.length) toast.error(t("error.photos"));
     if (picked.length === 0) return;
@@ -457,7 +598,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       if (prepared.length === 0) return;
       patch(origin, (thread) => ({
         ...thread,
-        photos: [...thread.photos, ...prepared].slice(0, 4),
+        photos: [...thread.photos, ...prepared].slice(0, 5),
       }));
     })();
   }
@@ -481,13 +622,30 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     return { ...thread, messages: replay.map(messageFrom) };
   }
 
+  function touchRecent(id: string) {
+    recentIdsRef.current = [id, ...recentIdsRef.current.filter((item) => item !== id)].slice(0, 5);
+  }
+
+  function pruneThreadViews(current: Record<string, ThreadView>, keepId: string) {
+    const keep = new Set<string>([LIVE, keepId, ...recentIdsRef.current]);
+    const next: Record<string, ThreadView> = {};
+    for (const [id, view] of Object.entries(current)) {
+      if (keep.has(id) || view.busy || view.queue.length > 0) next[id] = view;
+    }
+    if (!next[LIVE]) next[LIVE] = fresh();
+    return next;
+  }
+
   function openThread(id: string, prompts: string[], replay: TranscriptMessage[] = []) {
     activeRef.current = id;
     setActiveId(id);
+    touchRecent(id);
     setThreads((current) => {
       const existing = current[id];
-      if (!existing) return { ...current, [id]: fresh(prompts, replay) };
-      return { ...current, [id]: mergeReplay(existing, replay) };
+      const updated = existing
+        ? { ...current, [id]: mergeReplay(existing, replay) }
+        : { ...current, [id]: fresh(prompts, replay) };
+      return pruneThreadViews(updated, id);
     });
   }
 
@@ -522,15 +680,17 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     });
     const body = (await response.json()) as { error?: string };
     if (!response.ok) throw new Error(body.error || t("error.delete"));
-    setThreads((current) => {
-      const next = { ...current };
-      delete next[id];
-      return next;
-    });
-    if (activeRef.current === id) {
+    const wasActive = activeRef.current === id;
+    if (wasActive) {
       activeRef.current = LIVE;
       setActiveId(LIVE);
     }
+    setThreads((current) => {
+      const next = { ...current };
+      delete next[id];
+      if (wasActive) next[LIVE] = fresh();
+      return pruneThreadViews(next, wasActive ? LIVE : activeRef.current);
+    });
   }
 
   useEffect(() => {
@@ -596,29 +756,32 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     if (autoNew) return;
     let cancelled = false;
     void loadThreads()
-      .then((rows) => {
+      .then(async (rows) => {
         if (cancelled) return;
         const latest = rows[0];
         if (!latest || activeRef.current !== LIVE) return;
         activeRef.current = latest.id;
         setActiveId(latest.id);
+        touchRecent(latest.id);
         setThreads((current) => {
           const replay = (latest.messages ?? []) as TranscriptMessage[];
           const existing = current[latest.id];
-          if (!existing) return { ...current, [latest.id]: fresh(latest.prompts, replay) };
-          const next = mergeReplay(existing, replay);
-          if (next === existing) return current;
-          return { ...current, [latest.id]: next };
+          const updated = existing
+            ? { ...current, [latest.id]: mergeReplay(existing, replay) }
+            : { ...current, [latest.id]: fresh(latest.prompts, replay) };
+          return pruneThreadViews(updated, latest.id);
         });
+        await hydrateActive();
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [hydrateActive]);
 
   useEffect(() => {
     const timer = setInterval(() => {
+      void hydrateActive();
       void loadThreads(true)
         .then((rows) => {
           const remote = rows.find((thread) => thread.id === activeRef.current);
@@ -626,9 +789,6 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
           setThreads((current) => {
             const view = current[remote.id];
             if (!view) return current;
-            const replay = (remote.messages ?? []) as TranscriptMessage[];
-            const merged = mergeReplay(view, replay);
-            if (merged !== view) return { ...current, [remote.id]: merged };
             const known = view.messages.filter((message) => message.role === "user").map((message) => message.text);
             if (remote.prompts.length <= known.length) return current;
             const samePrefix = remote.prompts.slice(0, known.length).every((prompt, index) => prompt === known[index]);
@@ -648,7 +808,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
         .catch(() => undefined);
     }, 12000);
     return () => clearInterval(timer);
-  }, []);
+  }, [hydrateActive]);
 
   async function createThread() {
     const response = await fetch("/api/session", {
@@ -662,7 +822,15 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     }
     activeRef.current = body.id;
     setActiveId(body.id);
-    setThreads((current) => ({ ...current, [body.id!]: fresh() }));
+    touchRecent(body.id);
+    setThreads((current) => pruneThreadViews({ ...current, [body.id!]: fresh() }, body.id!));
+    upsertThread({
+      id: body.id,
+      title: "Новий тред",
+      updatedAt: new Date().toISOString(),
+      prompts: [],
+      messages: [],
+    });
   }
 
   function takeNext(origin: string): QueuedPrompt | null {
@@ -704,10 +872,44 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       messages: [
         ...thread.messages,
         { id: crypto.randomUUID(), role: "user", text, images: photos.filter((photo) => photo.src).map((photo) => photo.src), files: photos.filter((photo) => !photo.src).map((photo) => photo.name) },
-        { id: assistantId, role: "assistant", text: "", thought: "", steps: [], pending: true },
+        {
+          id: assistantId,
+          role: "assistant",
+          text: "",
+          thought: "",
+          steps: [],
+          parts: [],
+          pending: true,
+        },
       ],
     }));
     const retarget = (update: (thread: ThreadView) => ThreadView) => patch(box, update);
+    let textBuf = "";
+    let thoughtBuf = "";
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    const flushBuffers = () => {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      const textChunk = textBuf;
+      const thoughtChunk = thoughtBuf;
+      textBuf = "";
+      thoughtBuf = "";
+      if (!textChunk && !thoughtChunk) return;
+      retarget((thread) => ({
+        ...thread,
+        messages: patchAssistant(thread.messages, assistantId, (message) => {
+          let parts = message.parts;
+          if (thoughtChunk) parts = appendThought(parts, thoughtChunk);
+          if (textChunk) parts = appendText(parts, textChunk);
+          return withParts(message, parts);
+        }),
+      }));
+    };
+    const scheduleFlush = () => {
+      if (!flushTimer) flushTimer = setTimeout(flushBuffers, 32);
+    };
     const controller = new AbortController();
     abortRef.current.set(box, controller);
 
@@ -721,6 +923,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
             text,
             skill,
             threadId: box === LIVE ? undefined : box,
+            turnId: assistantId,
             modeId,
             config,
             images: photos.map((photo) => ({ mimeType: photo.mimeType, data: photo.data, name: photo.name })),
@@ -766,6 +969,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
                 rest[nextId] = live;
                 return rest;
               });
+              renameCachedThread(previous, nextId);
               setActiveId((current) => (current === previous ? nextId : current));
               if (activeRef.current === previous) activeRef.current = nextId;
               busyRef.current.delete(previous);
@@ -777,39 +981,46 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
                 toast.message(t("error.forked"));
               }
             } else if (event.type === "text") {
-              retarget((thread) => ({
-                ...thread,
-                messages: thread.messages.map((message) => {
-                  if (message.id !== assistantId || message.role !== "assistant") return message;
-                  const nextText = message.text + event.text;
-                  for (const url of localServerUrls(nextText)) {
-                    if (!isSameOriginUrl(url)) openInBrowser(url, isMcpWebUi(url));
-                  }
-                  return { ...message, text: nextText };
-                }),
-              }));
+              textBuf += event.text;
+              scheduleFlush();
             } else if (event.type === "thought") {
-              retarget((thread) => ({
-                ...thread,
-                messages: thread.messages.map((message) =>
-                  message.id === assistantId && message.role === "assistant"
-                    ? { ...message, thought: (message.thought + event.text).slice(-800) }
-                    : message,
-                ),
-              }));
+              thoughtBuf += event.text;
+              scheduleFlush();
             } else if (event.type === "tool") {
+              flushBuffers();
+              const toolStatus = event.status ?? "";
+              const toolKind = event.kind ?? "";
+              const earlyTool =
+                !toolStatus ||
+                toolStatus === "pending" ||
+                toolStatus === "in_progress" ||
+                toolStatus === "running";
+              if (
+                earlyTool &&
+                event.paths.length > 0 &&
+                toolKind !== "read" &&
+                toolKind !== "search" &&
+                toolKind !== "think"
+              ) {
+                void fetch("/api/checkpoints", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    action: "snapshot",
+                    threadId: box,
+                    turnId: assistantId,
+                    paths: event.paths,
+                  }),
+                }).catch(() => undefined);
+              }
               retarget((thread) => ({
                 ...thread,
-                messages: thread.messages.map((message) => {
-                  if (message.id !== assistantId || message.role !== "assistant") return message;
+                messages: patchAssistant(thread.messages, assistantId, (message) => {
                   const known = message.steps.find((step) => step.id === event.id);
                   const urls =
                     event.urls && event.urls.length > 0
                       ? [...new Set([...(known?.urls ?? []), ...event.urls])]
                       : known?.urls;
-                  for (const url of urls ?? []) {
-                    if (!isSameOriginUrl(url)) openInBrowser(url, isMcpWebUi(url));
-                  }
                   const step: ChatStep = known
                     ? {
                         ...known,
@@ -818,6 +1029,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
                         status: event.status ?? known.status,
                         paths: event.paths.length > 0 ? event.paths : known.paths,
                         urls,
+                        diff: event.diff ?? known.diff,
                       }
                     : {
                         id: event.id,
@@ -826,11 +1038,72 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
                         status: event.status || "in_progress",
                         paths: event.paths,
                         urls,
+                        diff: event.diff,
                       };
-                  const steps = known
-                    ? message.steps.map((item) => (item.id === step.id ? step : item))
-                    : [...message.steps, step];
-                  return { ...message, steps };
+                  return withParts(message, upsertTool(message.parts, step));
+                }),
+              }));
+            } else if (event.type === "ask") {
+              flushBuffers();
+              setAskPrompt({
+                requestId: event.requestId,
+                title: event.title,
+                questions: event.questions,
+              });
+            } else if (event.type === "plan") {
+              flushBuffers();
+              setPlanPrompt({
+                requestId: event.requestId,
+                name: event.name,
+                overview: event.overview,
+                plan: event.plan,
+                todos: event.todos,
+              });
+              if (event.todos.length) setTodos(event.todos);
+            } else if (event.type === "permission") {
+              flushBuffers();
+              setPermissionPrompt({
+                requestId: event.requestId,
+                title: event.title,
+                options: event.options,
+              });
+            } else if (event.type === "todos") {
+              setTodos((current) =>
+                event.merge
+                  ? [
+                      ...current.filter((todo) => !event.todos.some((next) => next.id === todo.id)),
+                      ...event.todos,
+                    ]
+                  : event.todos,
+              );
+            } else if (event.type === "task") {
+              setTasks((current) => {
+                const next = [...current];
+                for (const task of event.tasks) {
+                  const index = next.findIndex((item) => item.id === task.id);
+                  if (index >= 0) next[index] = { ...next[index], ...task };
+                  else next.push(task);
+                }
+                return next.slice(-12);
+              });
+            } else if (event.type === "image") {
+              flushBuffers();
+              retarget((thread) => ({
+                ...thread,
+                messages: patchAssistant(thread.messages, assistantId, (message) => {
+                  const line = event.description ? `\n${event.description}` : "";
+                  if (!event.src) {
+                    return line ? withParts(message, appendText(message.parts, line)) : message;
+                  }
+                  const step: ChatStep = {
+                    id: `image-${Date.now()}`,
+                    title: event.description || "image",
+                    kind: "image",
+                    status: "completed",
+                    paths: event.path ? [event.path] : [],
+                    urls: [event.src],
+                  };
+                  return withParts(message, appendImageStep(message.parts, step, line));
                 }),
               }));
             } else if (event.type === "error") {
@@ -838,23 +1111,36 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
             }
           }
         }
+        flushBuffers();
       } catch (error) {
         const aborted = error instanceof DOMException && error.name === "AbortError";
-        if (!aborted) toast.error(error instanceof Error ? error.message : t("error.chat"));
+        if (!aborted) {
+          logClientError("chat.runPrompt", error);
+          toast.error(error instanceof Error ? error.message : t("error.chat"));
+        }
       } finally {
+        flushBuffers();
         abortRef.current.delete(box);
         busyRef.current.delete(box);
         retarget((thread) => ({
           ...thread,
           busy: false,
-          messages: thread.messages.map((message) =>
-            message.id === assistantId && message.role === "assistant"
-              ? { ...message, pending: false }
-              : message,
-          ),
+          messages: patchAssistant(thread.messages, assistantId, (message) => {
+            const status = haltRef.current.has(box) ? "cancelled" : "completed";
+            return withParts(
+              { ...message, pending: false },
+              finalizeToolParts(message.parts, status),
+            );
+          }),
         }));
         if (haltRef.current.has(box)) {
           haltRef.current.delete(box);
+          const pending = pendingEditRef.current;
+          if (pending && pending.origin === box) {
+            pendingEditRef.current = null;
+            applyEditAndRun(pending);
+            return;
+          }
           return;
         }
         const next = takeNext(box);
@@ -872,10 +1158,84 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     })();
   }
 
+  function applyEditAndRun(edit: {
+    origin: string;
+    messageId: string;
+    text: string;
+    photos: PreparedPhoto[];
+    modeId: string;
+    config: Record<string, string>;
+    skill?: string;
+  }) {
+    patch(edit.origin, (thread) => {
+      const index = thread.messages.findIndex((message) => message.id === edit.messageId);
+      if (index < 0) return thread;
+      return {
+        ...thread,
+        modeId: edit.modeId,
+        config: edit.config,
+        draft: "",
+        photos: [],
+        command: null,
+        queue: [],
+        busy: false,
+        messages: thread.messages.slice(0, index),
+      };
+    });
+    runPrompt({
+      origin: edit.origin,
+      text: edit.text,
+      photos: edit.photos,
+      modeId: edit.modeId,
+      config: edit.config,
+      skill: edit.skill,
+    });
+  }
+
+  function editAndResend(
+    messageId: string,
+    input: {
+      text: string;
+      photos: PreparedPhoto[];
+      modeId: string;
+      config: Record<string, string>;
+      skill?: string;
+    },
+  ) {
+    const origin = activeRef.current;
+    const payload = { origin, messageId, ...input };
+    pendingEditRef.current = payload;
+    if (busyRef.current.has(origin)) {
+      haltRef.current.add(origin);
+      jumpRef.current.delete(origin);
+      abortRef.current.get(origin)?.abort();
+      void fetch("/api/chat/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ threadId: origin === LIVE ? undefined : origin }),
+      }).catch(() => undefined);
+      return;
+    }
+    pendingEditRef.current = null;
+    applyEditAndRun(payload);
+  }
+
   function send() {
     const origin = activeRef.current;
     const view = threads[origin];
-    const typed = view?.draft.trim() ?? "";
+    let typed = view?.draft.trim() ?? "";
+    if (typed.startsWith("&")) {
+      const cloud = typed.replace(/^&\s*/, "").trim();
+      openInBrowser(
+        cloud
+          ? `https://cursor.com/agents?prompt=${encodeURIComponent(cloud)}`
+          : "https://cursor.com/agents",
+        true,
+      );
+      toast.message("Cloud agent");
+      setDraft("");
+      return;
+    }
     const rows = view?.commands ?? [];
     const stored = view?.command ?? null;
     const token = typed.match(/^\/([A-Za-z0-9_.:-]{1,64})(?=$|[\s\n])/)?.[1] ?? "";
@@ -933,7 +1293,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ threadId: origin === LIVE ? undefined : origin }),
-    });
+    }).catch(() => undefined);
   }
 
   function sendNow(id: string) {
@@ -967,7 +1327,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ threadId: origin === LIVE ? undefined : origin }),
-    });
+    }).catch(() => undefined);
   }
 
   function removeQueued(id: string) {
@@ -1008,12 +1368,14 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     setMode,
     setCommand,
     setConfig,
+    pickConfig,
     loadOptions,
     addPhotos,
     removePhoto,
     insert,
     send,
     stop,
+    editAndResend,
     queue: active.queue,
     sendNow,
     removeQueued,
@@ -1021,6 +1383,14 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     createThread,
     removeThread,
     hydrateActive,
+    askPrompt,
+    planPrompt,
+    permissionPrompt,
+    todos,
+    tasks,
+    clearAsk: () => setAskPrompt(null),
+    clearPlan: () => setPlanPrompt(null),
+    clearPermission: () => setPermissionPrompt(null),
   };
 
   return <ChatContext.Provider value={model}>{children}</ChatContext.Provider>;

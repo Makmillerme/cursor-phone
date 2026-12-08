@@ -17,6 +17,9 @@ type SettingsState = {
   hiddenModels: string[];
   compactComposer: boolean;
   locale: Locale;
+  yoloMode: boolean;
+  sandbox: boolean;
+  worktree: boolean;
   cli?: CliCache;
 };
 
@@ -29,6 +32,9 @@ function readSettings(): SettingsState {
         : [],
       compactComposer: Boolean(parsed.compactComposer),
       locale: isLocale(parsed.locale) ? parsed.locale : "uk",
+      yoloMode: typeof parsed.yoloMode === "boolean" ? parsed.yoloMode : true,
+      sandbox: Boolean(parsed.sandbox),
+      worktree: Boolean(parsed.worktree),
       cli: parsed.cli
         ? {
             version: parsed.cli.version ?? null,
@@ -39,7 +45,14 @@ function readSettings(): SettingsState {
         : undefined,
     };
   } catch {
-    return { hiddenModels: [], compactComposer: false, locale: "uk" };
+    return {
+      hiddenModels: [],
+      compactComposer: false,
+      locale: "uk",
+      yoloMode: true,
+      sandbox: false,
+      worktree: false,
+    };
   }
 }
 
@@ -84,8 +97,14 @@ export async function POST(request: Request) {
     compactComposer:
       typeof body.compactComposer === "boolean" ? body.compactComposer : current.compactComposer,
     locale: isLocale(body.locale) ? body.locale : current.locale,
+    yoloMode: typeof body.yoloMode === "boolean" ? body.yoloMode : current.yoloMode,
+    sandbox: typeof body.sandbox === "boolean" ? body.sandbox : current.sandbox,
+    worktree: typeof body.worktree === "boolean" ? body.worktree : current.worktree,
     cli: current.cli,
   });
-  recordGuiChange("settings", `locale=${next.locale} compact=${next.compactComposer} hidden=${next.hiddenModels.length}`);
+  recordGuiChange(
+    "settings",
+    `locale=${next.locale} compact=${next.compactComposer} yolo=${next.yoloMode} sandbox=${next.sandbox} worktree=${next.worktree} hidden=${next.hiddenModels.length}`,
+  );
   return Response.json({ settings: next });
 }

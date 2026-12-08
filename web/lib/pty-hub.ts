@@ -268,35 +268,47 @@ export function subscribePtyRegistry(listener: () => void) {
   return () => watchers().delete(listener);
 }
 
+function ptyUtf8Env(base: Record<string, string | undefined> = process.env) {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (typeof value === "string") env[key] = value;
+  }
+  env.TERM = "xterm-256color";
+  env.COLORTERM = "truecolor";
+  env.PYTHONIOENCODING = "utf-8";
+  if (process.platform !== "win32") {
+    env.LANG = env.LANG || "en_US.UTF-8";
+    env.LC_ALL = env.LC_ALL || "en_US.UTF-8";
+  }
+  return env;
+}
+
 export function openPty(rows = 24, cols = 80) {
   const target = requireWorkspaceTarget();
   const id = randomUUID();
+  const width = Math.max(cols, 80);
+  const height = Math.max(rows, 24);
   let term: pty.IPty;
 
   if (target.kind === "ssh") {
     term = pty.spawn("ssh", sshArgs(target, remoteCdCommand(target.cwd, "exec $SHELL -l"), true), {
       name: "xterm-256color",
-      cols: Math.max(cols, 20),
-      rows: Math.max(rows, 8),
-      env: {
-        ...(process.env as Record<string, string>),
-        TERM: "xterm-256color",
-        COLORTERM: "truecolor",
-      },
+      cols: width,
+      rows: height,
+      env: ptyUtf8Env(),
     });
   } else {
     const shell = resolveShell();
     term = pty.spawn(shell.file, shell.args, {
       name: "xterm-256color",
-      cols: Math.max(cols, 20),
-      rows: Math.max(rows, 8),
+      cols: width,
+      rows: height,
       cwd: target.path,
       env: {
-        ...process.env,
-        TERM: "xterm-256color",
-        COLORTERM: "truecolor",
+        ...ptyUtf8Env(),
         CURSOR_PHONE_SHELL: shell.file,
-      } as Record<string, string>,
+        CURSOR_MOBILE_SHELL: shell.file,
+      },
     });
   }
 
@@ -362,20 +374,14 @@ export function openAgentPty(options: {
       name: "xterm-256color",
       cols: 120,
       rows: 32,
-      env: {
-        ...(process.env as Record<string, string>),
-        TERM: "xterm-256color",
-        COLORTERM: "truecolor",
-      },
+      env: ptyUtf8Env(),
     });
   } else {
     const cwd = options.cwd?.trim() ? path.resolve(options.cwd) : requireWorkspace();
     if (!insideLocalWorkspace(cwd)) throw new Error("cwd поза робочою директорією");
     const env: Record<string, string> = {
-      ...(process.env as Record<string, string>),
+      ...ptyUtf8Env(),
       ...phoneBrowserEnv(),
-      TERM: "xterm-256color",
-      COLORTERM: "truecolor",
     };
     for (const item of options.env ?? []) {
       if (item?.name) env[item.name] = String(item.value ?? "");
@@ -448,6 +454,8 @@ export function ptyResize(id: string, rows: number, cols: number) {
 export function ptyClose(id: string) {
   const slot = slots().get(id);
   if (!slot) return;
+  // agent shell is the CLI mirror — closing it would wipe live output.
+  if (slot.command === "agent shell") return;
   const g = globalThis as unknown as { cursorPhoneAgentShellId?: string };
   if (g.cursorPhoneAgentShellId === id) g.cursorPhoneAgentShellId = undefined;
   slots().delete(id);

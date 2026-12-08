@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { useI18n } from "@/components/i18n-provider";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { LOCALES } from "@/lib/i18n";
 import { isFamilyHidden, parseModelId } from "@/lib/model-variant";
 import {
@@ -36,6 +37,199 @@ import {
 
 type ModelRow = { id: string; name: string };
 
+function PlanAbout() {
+  const { t } = useI18n();
+  const [raw, setRaw] = useState<string>("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    setBusy(true);
+    void fetch("/api/agent-tools", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "about" }),
+    })
+      .then(async (response) => {
+        const body = (await response.json()) as { about?: unknown; raw?: string; error?: string };
+        if (cancelled) return;
+        if (body.about) setRaw(JSON.stringify(body.about, null, 2));
+        else setRaw(body.raw || body.error || "");
+      })
+      .catch((error) => {
+        if (!cancelled) setRaw(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        if (!cancelled) setBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  return (
+    <div className="flex flex-col gap-3 rounded-xl border p-3">
+      <p className="text-sm">{t("settings.about")}</p>
+      <pre className="max-h-64 overflow-auto rounded-lg bg-muted/40 p-3 font-mono text-[11px] whitespace-pre-wrap">
+        {busy ? "…" : raw || "—"}
+      </pre>
+      <Button asChild>
+        <a href="https://cursor.com/settings" target="_blank" rel="noreferrer">
+          {t("settings.openPlan")}
+        </a>
+      </Button>
+    </div>
+  );
+}
+
+type CustomizeKind = "rules" | "commands" | "skills" | "scripts" | "plans";
+
+function CustomizeFiles() {
+  const { t } = useI18n();
+  const [kind, setKind] = useState<CustomizeKind>("rules");
+  const [items, setItems] = useState<{ name: string; path: string; scope: string }[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [content, setContent] = useState("");
+  const [draftName, setDraftName] = useState("");
+  const editable = kind !== "scripts" && kind !== "plans";
+
+  async function refresh(nextKind = kind) {
+    const response = await fetch(`/api/customize?kind=${nextKind}`);
+    const body = (await response.json()) as { items?: { name: string; path: string; scope: string }[]; error?: string };
+    if (!response.ok) throw new Error(body.error || "fail");
+    setItems(body.items ?? []);
+  }
+
+  useEffect(() => {
+    setSelected(null);
+    setContent("");
+    setDraftName("");
+    void refresh().catch(() => setItems([]));
+  }, [kind]);
+
+  async function openFile(filePath: string) {
+    if (kind === "scripts" || kind === "plans") {
+      window.dispatchEvent(new CustomEvent("cursor-mobile-open-file", { detail: { path: filePath } }));
+      return;
+    }
+    const response = await fetch("/api/customize", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: filePath }),
+    });
+    const body = (await response.json()) as { content?: string; error?: string };
+    if (!response.ok) {
+      toast.error(body.error || "fail");
+      return;
+    }
+    setSelected(filePath);
+    setContent(body.content ?? "");
+  }
+
+  async function saveFile() {
+    if (!selected || !editable) return;
+    const response = await fetch("/api/customize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: selected, content }),
+    });
+    const body = (await response.json()) as { error?: string };
+    if (!response.ok) toast.error(body.error || "fail");
+    else toast.success(t("settings.mcpJsonSaved"));
+  }
+
+  async function createFile() {
+    if (!editable || !draftName.trim()) return;
+    const response = await fetch("/api/customize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ op: "create", kind, name: draftName.trim() }),
+    });
+    const body = (await response.json()) as { path?: string; content?: string; error?: string };
+    if (!response.ok) {
+      toast.error(body.error || "fail");
+      return;
+    }
+    toast.success(t("settings.customizeCreated"));
+    setDraftName("");
+    await refresh();
+    if (body.path) {
+      setSelected(body.path);
+      setContent(body.content ?? "");
+    }
+  }
+
+  const tabs: { id: CustomizeKind; label: string }[] = [
+    { id: "rules", label: t("settings.rules") },
+    { id: "commands", label: t("settings.commands") },
+    { id: "skills", label: t("settings.skills") },
+    { id: "plans", label: t("settings.plans") },
+    { id: "scripts", label: t("settings.scripts") },
+  ];
+
+  return (
+    <div className="flex flex-col gap-2 rounded-xl border p-3">
+      <p className="text-sm">{t("settings.customize")}</p>
+      <p className="text-xs text-muted-foreground">{t("settings.customizeHint")}</p>
+      <div className="flex flex-wrap gap-1">
+        {tabs.map((tab) => (
+          <Button
+            key={tab.id}
+            size="sm"
+            variant={kind === tab.id ? "secondary" : "ghost"}
+            onClick={() => setKind(tab.id)}
+          >
+            {tab.label}
+          </Button>
+        ))}
+      </div>
+      {editable ? (
+        <div className="flex min-w-0 items-center gap-1">
+          <Input
+            value={draftName}
+            onChange={(event) => setDraftName(event.target.value)}
+            placeholder={t("settings.customizeName")}
+            className="h-9 min-w-0 flex-1 text-xs"
+          />
+          <Button type="button" size="sm" disabled={!draftName.trim()} onClick={() => void createFile()}>
+            {t("settings.customizeCreate")}
+          </Button>
+        </div>
+      ) : null}
+      <div className="flex max-h-40 flex-col gap-1 overflow-y-auto">
+        {items.length === 0 ? (
+          <p className="text-xs text-muted-foreground">—</p>
+        ) : (
+          items.map((item) => (
+            <Button
+              key={item.path}
+              type="button"
+              variant={selected === item.path ? "secondary" : "ghost"}
+              className="h-auto justify-start px-2 py-1.5 text-left text-xs"
+              onClick={() => void openFile(item.path)}
+            >
+              <span className="truncate">
+                {item.scope}:{item.name}
+                {kind === "scripts" || kind === "plans" ? ` · ${t("settings.customizeOpenCode")}` : ""}
+              </span>
+            </Button>
+          ))
+        )}
+      </div>
+      {selected && editable ? (
+        <>
+          <Textarea
+            className="min-h-40 w-full font-mono text-xs"
+            value={content}
+            onChange={(event) => setContent(event.target.value)}
+          />
+          <Button type="button" onClick={() => void saveFile()}>
+            {t("settings.mcpSave")}
+          </Button>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
 export function SettingsSheet({
   open,
   onOpenChange,
@@ -59,7 +253,11 @@ export function SettingsSheet({
     if (!next) document.body.style.removeProperty("pointer-events");
   };
   const [data, setData] = useState<SettingsPayload | null>(() => peekSettings());
-  const [section, setSection] = useState<"app" | "plan" | "customize" | "models" | "mcp" | "integrations">("app");
+  const [section, setSection] = useState<
+    "app" | "plan" | "customize" | "models" | "mcp" | "integrations" | "diagnostics"
+  >("app");
+  const [diagnostics, setDiagnostics] = useState<{ at: string; scope: string; message: string }[]>([]);
+  const [diagnosticsPath, setDiagnosticsPath] = useState("");
   const [catalog, setCatalog] = useState<ModelRow[]>(() => peekCatalog()?.models.length ? peekCatalog()!.models : models);
   const [variants, setVariants] = useState(() => peekCatalog()?.variants ?? []);
   const [catalogError, setCatalogError] = useState<string | null>(() => peekCatalog()?.error ?? null);
@@ -121,6 +319,30 @@ export function SettingsSheet({
   useEffect(() => {
     if (!sheetOpen || section !== "integrations") return;
     void loadGithub().catch(() => undefined);
+  }, [sheetOpen, section]);
+
+  useEffect(() => {
+    if (!sheetOpen || section !== "diagnostics") return;
+    void fetch("/api/diagnostics", { cache: "no-store" })
+      .then(async (response) => {
+        const body = (await response.json()) as {
+          entries?: { at?: string; scope?: string; message?: string }[];
+          path?: string;
+        };
+        setDiagnosticsPath(body.path || "");
+        setDiagnostics(
+          (body.entries ?? [])
+            .map((entry) => ({
+              at: entry.at || "",
+              scope: entry.scope || "",
+              message: entry.message || "",
+            }))
+            .reverse(),
+        );
+      })
+      .catch(() => {
+        setDiagnostics([]);
+      });
   }, [sheetOpen, section]);
 
   async function githubAction(action: "github-connect" | "github-disconnect") {
@@ -197,7 +419,7 @@ export function SettingsSheet({
       <SheetContent side="bottom" className="flex h-[85dvh] max-h-[85dvh] w-full max-w-full min-w-0 flex-col gap-0 overflow-x-hidden overflow-y-hidden p-0 data-[side=bottom]:h-[85dvh]">
         <SheetHeader className="border-b">
           <SheetTitle>{t("settings.title")}</SheetTitle>
-          <SheetDescription>{data?.auth.email || "Cursor Phone"}</SheetDescription>
+          <SheetDescription>{data?.auth.email || "Cursor Mobile"}</SheetDescription>
         </SheetHeader>
         <div className="flex flex-wrap gap-1 border-b px-2 py-2">
           {(
@@ -208,6 +430,7 @@ export function SettingsSheet({
               ["models", t("settings.models")],
               ["mcp", t("settings.mcp")],
               ["integrations", t("settings.tabIntegrations")],
+              ["diagnostics", t("settings.diagnostics")],
             ] as const
           ).map(([id, label]) => (
             <Button
@@ -250,33 +473,63 @@ export function SettingsSheet({
               </>
             ) : null}
             {section === "plan" ? (
-              <div className="rounded-xl border p-3">
-                <p className="font-mono text-sm">{data?.auth.email || "—"}</p>
-                <p className="mt-2 font-mono text-xs text-muted-foreground">
-                  {t("settings.planHint")}
-                </p>
-                <Button className="mt-3" asChild>
-                  <a href={data?.planUrl || "https://cursor.com/settings"} target="_blank" rel="noreferrer">
-                    {t("settings.openPlan")}
-                  </a>
-                </Button>
-              </div>
+              <PlanAbout />
             ) : null}
             {section === "customize" ? (
-              <div className="flex items-center justify-between rounded-xl border px-3 py-3">
-                <div>
-                  <p className="text-sm">{t("settings.compact")}</p>
-                  <p className="font-mono text-xs text-muted-foreground">{t("settings.compactHint")}</p>
+              <div className="flex flex-col gap-3">
+                <div className="flex items-center justify-between rounded-xl border px-3 py-3">
+                  <div>
+                    <p className="text-sm">{t("settings.compact")}</p>
+                    <p className="text-xs text-muted-foreground">{t("settings.compactHint")}</p>
+                  </div>
+                  <Switch
+                    checked={Boolean(data?.settings.compactComposer)}
+                    onCheckedChange={(checked) => void save({ compactComposer: checked })}
+                  />
                 </div>
-                <Switch
-                  checked={Boolean(data?.settings.compactComposer)}
-                  onCheckedChange={(checked) => void save({ compactComposer: checked })}
-                />
+                <div className="flex items-center justify-between rounded-xl border px-3 py-3">
+                  <div>
+                    <p className="text-sm">{t("settings.yolo")}</p>
+                    <p className="text-xs text-muted-foreground">{t("settings.yoloHint")}</p>
+                  </div>
+                  <Switch
+                    checked={data?.settings.yoloMode !== false}
+                    onCheckedChange={(checked) => void save({ yoloMode: checked })}
+                  />
+                </div>
+                <div className="flex items-center justify-between rounded-xl border px-3 py-3">
+                  <div>
+                    <p className="text-sm">{t("settings.sandbox")}</p>
+                    <p className="text-xs text-muted-foreground">{t("settings.sandboxHint")}</p>
+                  </div>
+                  <Switch
+                    checked={Boolean(data?.settings.sandbox)}
+                    onCheckedChange={(checked) => {
+                      void save({ sandbox: checked });
+                      void fetch("/api/agent-tools", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ action: "sandbox", enabled: checked }),
+                      }).catch(() => undefined);
+                    }}
+                  />
+                </div>
+                <div className="flex items-center justify-between rounded-xl border px-3 py-3">
+                  <div>
+                    <p className="text-sm">{t("settings.worktree")}</p>
+                    <p className="text-xs text-muted-foreground">{t("settings.worktreeHint")}</p>
+                  </div>
+                  <Switch
+                    checked={Boolean(data?.settings.worktree)}
+                    onCheckedChange={(checked) => void save({ worktree: checked })}
+                  />
+                </div>
+                <CustomizeFiles />
               </div>
             ) : null}
             {section === "models" ? (
               <div className="flex flex-col gap-2">
-                <p className="font-mono text-xs text-muted-foreground">
+                <p className="text-xs text-muted-foreground">
                   {t("settings.modelsHint")}
                 </p>
                 {catalog.length === 0 ? (
@@ -321,7 +574,7 @@ export function SettingsSheet({
                 <p className="text-sm font-medium">{t("settings.github")}</p>
                 {github.connected ? (
                   <>
-                    <p className="font-mono text-xs text-muted-foreground">
+                    <p className="text-xs text-muted-foreground">
                       {t("settings.githubAs", { user: github.user || "" })}
                     </p>
                     <Button variant="outline" onClick={() => void githubAction("github-disconnect")}>
@@ -330,7 +583,7 @@ export function SettingsSheet({
                   </>
                 ) : (
                   <>
-                    <p className="font-mono text-xs text-muted-foreground">
+                    <p className="text-xs text-muted-foreground">
                       {t("settings.githubToken")}
                     </p>
                     <Input
@@ -343,6 +596,45 @@ export function SettingsSheet({
                       {t("settings.connect")}
                     </Button>
                   </>
+                )}
+              </div>
+            ) : null}
+            {section === "diagnostics" ? (
+              <div className="flex flex-col gap-3">
+                <p className="text-xs text-muted-foreground">{t("settings.diagnosticsHint")}</p>
+                {diagnosticsPath ? (
+                  <p className="wrap-anywhere font-mono text-[11px] text-muted-foreground">{diagnosticsPath}</p>
+                ) : null}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  className="self-start"
+                  disabled={diagnostics.length === 0}
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(JSON.stringify(diagnostics, null, 2));
+                      toast.success(t("settings.diagnosticsCopied"));
+                    } catch {
+                      toast.error(t("files.copyFail"));
+                    }
+                  }}
+                >
+                  {t("settings.diagnosticsCopy")}
+                </Button>
+                {diagnostics.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">{t("settings.diagnosticsEmpty")}</p>
+                ) : (
+                  <div className="flex max-h-80 flex-col gap-2 overflow-y-auto">
+                    {diagnostics.map((entry, index) => (
+                      <div key={`${entry.at}-${index}`} className="rounded-xl border px-3 py-2">
+                        <p className="text-[11px] text-muted-foreground">
+                          {entry.at} · {entry.scope}
+                        </p>
+                        <p className="mt-1 wrap-anywhere text-xs">{entry.message}</p>
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
             ) : null}

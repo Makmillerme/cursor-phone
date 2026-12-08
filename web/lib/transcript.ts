@@ -1,7 +1,9 @@
 import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
+import { rename } from "node:fs/promises";
 import path from "node:path";
 
-import type { TranscriptMessage, TranscriptStep } from "@/lib/chat-record";
+import type { TranscriptMessage, TranscriptPart, TranscriptStep } from "@/lib/chat-record";
+import { partsFromLegacy } from "@/lib/assistant-parts";
 import { phoneTranscriptsDir } from "@/lib/runtime-config";
 
 const DIR = phoneTranscriptsDir();
@@ -29,11 +31,17 @@ export async function readMessages(id: string): Promise<TranscriptMessage[] | nu
         messages.push({ role: "user", text: row.text });
       } else if (row.role === "assistant" && typeof row.text === "string") {
         const steps = Array.isArray(row.steps) ? row.steps.flatMap(readStep) : [];
+        const thought = typeof row.thought === "string" ? row.thought : "";
+        const rawParts = Array.isArray((row as { parts?: unknown }).parts)
+          ? ((row as { parts: TranscriptPart[] }).parts)
+          : undefined;
+        const parts = partsFromLegacy({ text: row.text, thought, steps, parts: rawParts });
         messages.push({
           role: "assistant",
           text: row.text,
-          thought: typeof row.thought === "string" ? row.thought : "",
+          thought,
           steps,
+          parts,
         });
       }
     } catch {
@@ -69,4 +77,15 @@ export async function removeMessages(id: string) {
   const file = fileFor(id);
   if (!file) return;
   await rm(file, { force: true });
+}
+
+export async function renameMessages(from: string, to: string) {
+  const source = fileFor(from);
+  const target = fileFor(to);
+  if (!source || !target || from === to) return;
+  try {
+    await rename(source, target);
+  } catch {
+    // Missing transcript is fine for a brand-new local id.
+  }
 }

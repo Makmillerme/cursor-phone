@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronLeftIcon, PlusIcon, SquareStackIcon, XIcon } from "lucide-react";
+import { PlusIcon, RotateCwIcon, SquareStackIcon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useI18n } from "@/components/i18n-provider";
@@ -57,10 +57,10 @@ const embedCache = new Map<string, boolean>();
 const directSandbox =
   "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-presentation";
 
-function useEmbed(url: string | null) {
-  const [state, setState] = useState<{ url: string | null; mode: "pending" | "direct" | "proxy" }>({
+function useEmbed(url: string | null): "direct" | "proxy" {
+  const [state, setState] = useState<{ url: string | null; mode: "direct" | "proxy" }>({
     url: null,
-    mode: "pending",
+    mode: "proxy",
   });
   useEffect(() => {
     if (!url) return;
@@ -70,7 +70,7 @@ function useEmbed(url: string | null) {
       return;
     }
     let cancel = false;
-    setState({ url, mode: "pending" });
+    setState({ url, mode: "proxy" });
     const controller = new AbortController();
     fetch(`/api/embed?url=${encodeURIComponent(url)}`, { cache: "no-store", signal: controller.signal })
       .then((response) => response.json())
@@ -87,10 +87,10 @@ function useEmbed(url: string | null) {
       controller.abort();
     };
   }, [url]);
-  if (!url) return "pending";
+  if (!url) return "proxy";
   const known = embedCache.get(url);
   if (known !== undefined) return known ? "direct" : "proxy";
-  if (state.url !== url) return "pending";
+  if (state.url !== url) return "proxy";
   return state.mode;
 }
 
@@ -140,8 +140,6 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
   const [challengeUrl, setChallengeUrl] = useState<string | null>(null);
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
-  const pullRef = useRef({ y: 0, top: 0 });
-  const reloadRef = useRef(() => {});
   const page = pages.find((item) => item.id === active) ?? pages[0];
   const visit = page?.visits[page.index];
   const video = visit?.kind === "page" ? youtubeEmbed(visit.url) : null;
@@ -169,22 +167,10 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
     patch(page.id, (item) => withVisit(item, { kind: "page", url }));
   }
 
-  function back() {
-    if (!page || page.index === 0) return;
-    setChallengeUrl(null);
-    patch(page.id, (item) => {
-      const index = item.index - 1;
-      const previous = item.visits[index];
-      return { ...item, index, title: visitTitle(previous), draft: visitDraft(previous) };
-    });
-  }
-
   function reload() {
     if (!page || !visit || visit.kind === "home") return;
     patch(page.id, (item) => ({ ...item, stamp: item.stamp + 1 }));
   }
-
-  reloadRef.current = reload;
 
   function add() {
     const id = crypto.randomUUID();
@@ -245,7 +231,8 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       const data = event.data as { type?: string; url?: string; query?: string };
-      if (data?.type === "cursor-phone-blocked" && typeof data.url === "string" && data.url) {
+      const type = typeof data?.type === "string" ? data.type.replace(/^cursor-phone-/, "cursor-mobile-") : "";
+      if (type === "cursor-mobile-blocked" && typeof data.url === "string" && data.url) {
         const current = pagesRef.current.find((item) => item.id === active) ?? pagesRef.current[0];
         if (!current) return;
         const next = pagesRef.current.map((item) =>
@@ -258,10 +245,10 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
       }
       const current = pagesRef.current.find((item) => item.id === active) ?? pagesRef.current[0];
       if (!current) return;
-      const query = data?.type === "cursor-phone-search" ? data.query?.trim() : "";
+      const query = type === "cursor-mobile-search" ? data.query?.trim() : "";
       const visitNext = query
         ? ({ kind: "search", query } as const)
-        : data?.type === "cursor-phone-browse" && data.url
+        : type === "cursor-mobile-browse" && data.url
           ? ({ kind: "page", url: data.url } as const)
           : null;
       if (!visitNext) return;
@@ -277,7 +264,6 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
     if (!page || visit?.kind !== "search") return;
     const id = page.id;
     const query = visit.query;
-    const stamp = page.stamp;
     let cancel = false;
     setResults((current) => ({
       ...current,
@@ -354,14 +340,6 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
     challengeUrl && visit.kind === "page" && (visit.url === challengeUrl || page.draft === challengeUrl),
   );
 
-  function rememberPull(target: HTMLElement, y: number) {
-    pullRef.current = { y, top: target.scrollTop };
-  }
-
-  function releasePull(y: number) {
-    if (pullRef.current.top <= 0 && y - pullRef.current.y > 72) reloadRef.current();
-  }
-
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
       <form
@@ -377,11 +355,11 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
           variant="ghost"
           size="icon-lg"
           className={control}
-          disabled={page.index === 0}
-          onClick={back}
+          disabled={!visit || visit.kind === "home"}
+          onClick={reload}
         >
-          <ChevronLeftIcon />
-          <span className="sr-only">{t("browser.back")}</span>
+          <RotateCwIcon />
+          <span className="sr-only">{t("browser.reload")}</span>
         </Button>
         <Input
           value={page.draft}
@@ -411,7 +389,7 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
                   <Button
                     type="button"
                     variant="ghost"
-                    className={`h-11 min-w-0 flex-1 justify-start px-3 font-mono ${
+                    className={`h-11 min-w-0 flex-1 justify-start px-3 ${
                       item.id === page.id ? "bg-muted" : ""
                     }`}
                     onClick={() => {
@@ -437,7 +415,7 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
       </form>
       {showChallenge && challengeUrl ? (
         <div className="flex items-center gap-2 border-b bg-muted/40 px-3 py-2">
-          <p className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
+          <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
             {t("browser.challenge")}
           </p>
           <Button type="button" size="sm" className="shrink-0" asChild>
@@ -469,22 +447,18 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
             className="min-h-0 w-full flex-1 border-0 bg-background"
           />
         ) : catalog ? (
-          <div
-            className="min-h-0 flex-1 overflow-y-auto bg-background"
-            onTouchStart={(event) => rememberPull(event.currentTarget, event.touches[0]?.clientY ?? 0)}
-            onTouchEnd={(event) => releasePull(event.changedTouches[0]?.clientY ?? 0)}
-          >
+          <div className="min-h-0 flex-1 overflow-y-auto bg-background">
             {!feed || feed.url !== visit.url || (feed.status === "loading" && feed.items.length === 0) ? (
               <div className="flex justify-center py-16">
                 <Spinner />
               </div>
             ) : feed.status === "empty" ? (
-              <p className="px-6 py-16 text-center font-mono text-sm text-muted-foreground">
+              <p className="px-6 py-16 text-center text-sm text-muted-foreground">
                 {t("browser.feedFail")}
               </p>
             ) : (
               <div className="flex flex-col gap-1 px-2 py-2">
-                {feed.title ? <p className="px-3 py-2 font-mono text-xs text-muted-foreground">{feed.title}</p> : null}
+                {feed.title ? <p className="px-3 py-2 text-xs text-muted-foreground">{feed.title}</p> : null}
                 {feed.items.map((item) => {
                   const meta = [item.author, item.length, item.views].filter(Boolean).join(" · ");
                   return (
@@ -518,10 +492,6 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
               </div>
             )}
           </div>
-        ) : embed === "pending" ? (
-          <div className="flex min-h-0 flex-1 items-center justify-center bg-background">
-            <Spinner />
-          </div>
         ) : embed === "direct" ? (
           <iframe
             key={`${visit.url}:${page.stamp}`}
@@ -543,38 +513,12 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
               }
             })()}
             className="min-h-0 w-full flex-1 border-0 bg-background"
-            onLoad={(event) => {
-              const doc = event.currentTarget.contentDocument;
-              if (!doc) return;
-              let start = 0;
-              let top = 0;
-              doc.addEventListener(
-                "touchstart",
-                (touch) => {
-                  start = touch.touches[0]?.clientY ?? 0;
-                  top = doc.scrollingElement?.scrollTop ?? 0;
-                },
-                { passive: true },
-              );
-              doc.addEventListener(
-                "touchend",
-                (touch) => {
-                  const end = touch.changedTouches[0]?.clientY ?? 0;
-                  if (top <= 0 && end - start > 72) reloadRef.current();
-                },
-                { passive: true },
-              );
-            }}
           />
         )
       ) : (
-        <div
-          className="min-h-0 flex-1 overflow-y-auto bg-background"
-          onTouchStart={(event) => rememberPull(event.currentTarget, event.touches[0]?.clientY ?? 0)}
-          onTouchEnd={(event) => releasePull(event.changedTouches[0]?.clientY ?? 0)}
-        >
+        <div className="min-h-0 flex-1 overflow-y-auto bg-background">
           {visit.kind === "home" ? (
-            <div className="flex flex-col gap-3 px-6 py-16 text-center font-mono text-sm text-muted-foreground">
+            <div className="flex flex-col gap-3 px-6 py-16 text-center text-sm text-muted-foreground">
               <p>{t("browser.empty")}</p>
               <p className="text-xs">{t("browser.searchHint")}</p>
             </div>
@@ -583,13 +527,13 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
               <Spinner />
             </div>
           ) : found?.status === "empty" ? (
-            <p className="px-6 py-16 text-center font-mono text-sm text-muted-foreground">
+            <p className="px-6 py-16 text-center text-sm text-muted-foreground">
               {t("browser.nothing")}
             </p>
           ) : (
             <div className="flex flex-col gap-1 px-2 py-2">
               {found?.source ? (
-                <p className="px-3 py-1 font-mono text-[11px] text-muted-foreground">
+                <p className="px-3 py-1 text-[11px] text-muted-foreground">
                   {t("browser.source", {
                     source: found.source === "google" ? "Google" : found.source === "bing" ? "Bing" : "DuckDuckGo",
                   })}
@@ -603,7 +547,7 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
                   className="h-auto min-w-0 flex-col items-start gap-0.5 px-3 py-3 text-left"
                   onClick={() => patch(page.id, (item) => withVisit(item, { kind: "page", url: hit.url }))}
                 >
-                  <span className="w-full truncate font-mono text-sm">{hit.title}</span>
+                  <span className="w-full truncate text-sm">{hit.title}</span>
                   <span className="w-full truncate text-xs font-normal text-muted-foreground">{hit.url}</span>
                   {hit.snippet ? (
                     <span className="line-clamp-2 w-full text-xs font-normal text-muted-foreground">{hit.snippet}</span>

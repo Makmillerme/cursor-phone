@@ -55,7 +55,9 @@ export function WorkspaceGate({ onReady }: { onReady: (workspace: string) => voi
 
   useEffect(() => {
     if (platform === "android") {
-      const granted = window.localStorage.getItem("cursor-phone-storage") === "1";
+      const granted =
+        window.localStorage.getItem("cursor-mobile-storage") === "1" ||
+        window.localStorage.getItem("cursor-phone-storage") === "1";
       setStorageOk(granted);
       if (!granted) {
         setLoading(false);
@@ -118,6 +120,7 @@ export function WorkspaceGate({ onReady }: { onReady: (workspace: string) => voi
           // Not all browsers expose storage permission names.
         }
       }
+      window.localStorage.setItem("cursor-mobile-storage", "1");
       window.localStorage.setItem("cursor-phone-storage", "1");
       setStorageOk(true);
       toast.success(t("gate.storageOn"));
@@ -134,8 +137,8 @@ export function WorkspaceGate({ onReady }: { onReady: (workspace: string) => voi
           <ShieldIcon className="size-6" />
         </div>
         <div className="flex flex-col gap-2">
-          <h1 className="font-mono text-base font-semibold">{t("gate.storageTitle")}</h1>
-          <p className="font-mono text-xs leading-relaxed text-muted-foreground">
+          <h1 className="text-base font-semibold">{t("gate.storageTitle")}</h1>
+          <p className="text-xs leading-relaxed text-muted-foreground">
             {t("gate.storageBody")}
           </p>
         </div>
@@ -149,8 +152,8 @@ export function WorkspaceGate({ onReady }: { onReady: (workspace: string) => voi
   return (
     <div className="mx-auto flex w-full max-w-lg min-h-0 flex-1 flex-col overflow-hidden bg-background">
       <div className="flex flex-col gap-2 border-b px-4 py-4 pt-[max(1rem,env(safe-area-inset-top))]">
-        <h1 className="font-mono text-base font-semibold">{t("gate.pickTitle")}</h1>
-        <p className="font-mono text-xs text-muted-foreground">
+        <h1 className="text-base font-semibold">{t("gate.pickTitle")}</h1>
+        <p className="text-xs text-muted-foreground">
           {t("gate.pickBody")}
         </p>
         {platform === "pc" ? (
@@ -227,7 +230,7 @@ export function WorkspaceGate({ onReady }: { onReady: (workspace: string) => voi
               </button>
             ))}
             {directory && directory.items.length === 0 ? (
-              <p className="px-3 py-8 text-center font-mono text-xs text-muted-foreground">
+              <p className="px-3 py-8 text-center text-xs text-muted-foreground">
                 {t("gate.noSubfolders")}
               </p>
             ) : null}

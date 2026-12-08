@@ -7,7 +7,9 @@ import { BrowserScreen } from "@/components/browser-screen";
 import { ChatProvider, useChatModel } from "@/components/chat-model";
 import { ChatScreen } from "@/components/chat-screen";
 import { EditorScreen } from "@/components/editor-screen";
+import { TabErrorBoundary } from "@/components/error-boundary";
 import { FileSheet } from "@/components/file-sheet";
+import { ImagePreviewDialog } from "@/components/image-preview-dialog";
 import { ProjectLauncher } from "@/components/project-launcher";
 import { SettingsSheet } from "@/components/settings-sheet";
 import { SetupWizard } from "@/components/setup-wizard";
@@ -17,6 +19,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useI18n } from "@/components/i18n-provider";
 import { openInBrowser } from "@/lib/browser-open";
+import { installClientLog } from "@/lib/client-log";
+import { isImagePath } from "@/lib/file-kinds";
 import { prefetchSheets, resetSheetData } from "@/lib/sheet-data";
 
 type Phase = "loading" | "setup" | "launcher" | "workspace";
@@ -38,7 +42,18 @@ function Shell({
   const [sawTerminal, setSawTerminal] = useState(false);
   const [sawCode, setSawCode] = useState(false);
   const [editorPath, setEditorPath] = useState<string | null>(null);
+  const [imagePath, setImagePath] = useState<string | null>(null);
   const revealBrowser = useCallback(() => setTab("browser"), []);
+
+  function openWorkspaceFile(path: string) {
+    if (isImagePath(path)) {
+      setImagePath(path);
+      return;
+    }
+    setEditorPath(path);
+    setSawCode(true);
+    setTab("code");
+  }
 
   useEffect(() => {
     const source = new EventSource("/api/browser");
@@ -52,6 +67,17 @@ function Shell({
       }
     };
     return () => source.close();
+  }, []);
+
+  useEffect(() => {
+    const onOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ path?: string }>).detail;
+      const next = typeof detail?.path === "string" ? detail.path : "";
+      if (!next) return;
+      openWorkspaceFile(next);
+    };
+    window.addEventListener("cursor-mobile-open-file", onOpen as EventListener);
+    return () => window.removeEventListener("cursor-mobile-open-file", onOpen as EventListener);
   }, []);
 
   useEffect(() => {
@@ -123,14 +149,7 @@ function Shell({
               <span className="sr-only">{t("nav.code")}</span>
             </TabsTrigger>
           </TabsList>
-          <FileSheet
-            onOpenFile={(path) => {
-              setEditorPath(path);
-              setSawCode(true);
-              setTab("code");
-            }}
-            onLeaveWorkspace={onLeaveWorkspace}
-          />
+          <FileSheet onOpenFile={openWorkspaceFile} onLeaveWorkspace={onLeaveWorkspace} />
         </div>
         <div className="relative min-h-0 min-w-0 flex-1">
           <div
@@ -139,7 +158,9 @@ function Shell({
             }`}
             aria-hidden={tab !== "chat"}
           >
-            <ChatScreen visible={tab === "chat"} />
+            <TabErrorBoundary name="chat" label={t("nav.chat")}>
+              <ChatScreen visible={tab === "chat"} />
+            </TabErrorBoundary>
           </div>
           {sawTerminal ? (
             <div
@@ -149,7 +170,9 @@ function Shell({
                   : "hidden"
               }
             >
-              <TerminalScreen />
+              <TabErrorBoundary name="terminal" label={t("nav.terminal")}>
+                <TerminalScreen visible={tab === "terminal"} />
+              </TabErrorBoundary>
             </div>
           ) : null}
           <div
@@ -159,7 +182,9 @@ function Shell({
                 : "hidden"
             }
           >
-            <BrowserScreen onReveal={revealBrowser} />
+            <TabErrorBoundary name="browser" label={t("nav.browser")}>
+              <BrowserScreen onReveal={revealBrowser} />
+            </TabErrorBoundary>
           </div>
           {sawCode ? (
             <div
@@ -169,11 +194,20 @@ function Shell({
                   : "hidden"
               }
             >
-              <EditorScreen path={editorPath} onInsert={insert} />
+              <TabErrorBoundary name="code" label={t("nav.code")}>
+                <EditorScreen path={editorPath} onInsert={insert} />
+              </TabErrorBoundary>
             </div>
           ) : null}
         </div>
       </Tabs>
+      <ImagePreviewDialog
+        path={imagePath}
+        open={Boolean(imagePath)}
+        onOpenChange={(next) => {
+          if (!next) setImagePath(null);
+        }}
+      />
     </div>
   );
 }
@@ -183,6 +217,10 @@ export function PhoneShell() {
   const [workspaceKey, setWorkspaceKey] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [autoNew, setAutoNew] = useState(false);
+
+  useEffect(() => {
+    installClientLog();
+  }, []);
 
   async function boot() {
     const [setupRes, workspaceRes] = await Promise.all([

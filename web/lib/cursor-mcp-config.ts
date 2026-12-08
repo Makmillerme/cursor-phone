@@ -1,13 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
+import { isBuiltinMobileMcp, LEGACY_PHONE_MCP_NAME, mobileHomeDir, MOBILE_MCP_NAME } from "@/lib/mobile-env";
 import { recordGuiChange } from "@/lib/phone-change-log";
 import { phoneApiBase } from "@/lib/phone-pty-context";
 import { webDir } from "@/lib/runtime-config";
 import { getWorkspaceTarget, workspaceCwd } from "@/lib/workspace-target";
 
-export const PHONE_MCP_NAME = "cursor-phone";
+export const PHONE_MCP_NAME = MOBILE_MCP_NAME;
+export const MOBILE_MCP_LEGACY = LEGACY_PHONE_MCP_NAME;
 
 export type McpScope = "user" | "project";
 export type McpTransport = "stdio" | "http" | "sse";
@@ -28,7 +29,7 @@ type FileShape = {
 };
 
 function homeDir() {
-  return process.env.CURSOR_PHONE_HOME?.trim() || process.env.HOME?.trim() || os.homedir();
+  return mobileHomeDir();
 }
 
 export function userMcpPath() {
@@ -102,36 +103,113 @@ function rowsFrom(scope: McpScope, servers: Record<string, Record<string, unknow
       transport: transportOf(raw),
       detail: detailOf(raw),
       envKeys: envKeyCount(raw),
-      builtin: id === PHONE_MCP_NAME && scope === "user",
+      builtin: isBuiltinMobileMcp(id) && scope === "user",
     }))
     .sort((a, b) => a.id.localeCompare(b.id));
 }
 
 export function builtinPhoneServer(): Record<string, unknown> {
   const script = path.join(webDir(), "scripts", "browser-mcp.mjs");
+  const api = phoneApiBase();
   return {
     command: process.execPath,
     args: [script],
-    env: { CURSOR_PHONE_API: phoneApiBase() },
+    env: { CURSOR_MOBILE_API: api, CURSOR_PHONE_API: api },
   };
 }
 
+export const builtinMobileServer = builtinPhoneServer;
+
+function isSerenaServer(raw: Record<string, unknown>) {
+  const command = String(raw.command ?? "").toLowerCase();
+  const args = Array.isArray(raw.args) ? raw.args.map((item) => String(item).toLowerCase()) : [];
+  const hay = `${command} ${args.join(" ")}`;
+  return hay.includes("serena") && hay.includes("start-mcp-server");
+}
+
+function stripSerenaProjectArgs(args: string[]) {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const item = args[i];
+    if (item === "--project-from-cwd") continue;
+    if (item === "--project") {
+      i += 1;
+      continue;
+    }
+    if (item.startsWith("--project=")) continue;
+    out.push(item);
+  }
+  return out;
+}
+
+/** Bind Serena to the Phone-selected workspace, never the Phone app repo by accident. */
+function withSerenaPhoneArgs(raw: Record<string, unknown>) {
+  if (!isSerenaServer(raw)) return { raw, changed: false };
+  const original = Array.isArray(raw.args) ? raw.args.map((item) => String(item)) : [];
+  let args = stripSerenaProjectArgs(original);
+  const workspace = workspaceCwd().trim();
+  if (workspace) {
+    args.push("--project", workspace);
+  } else {
+    args.push("--project-from-cwd");
+  }
+  const dashAt = args.findIndex((item) => item === "--open-web-dashboard");
+  if (dashAt >= 0) {
+    args = args.filter((_, index) => index !== dashAt && index !== dashAt + 1);
+  }
+  args.push("--open-web-dashboard", "False");
+  const changed = JSON.stringify(original) !== JSON.stringify(args);
+  return changed ? { raw: { ...raw, args }, changed: true } : { raw, changed: false };
+}
+
+function ensureSerenaForPhoneWorkspace(data: { servers: Record<string, Record<string, unknown>> }) {
+  let changed = false;
+  for (const [name, raw] of Object.entries(data.servers)) {
+    const next = withSerenaPhoneArgs(raw);
+    if (!next.changed) continue;
+    data.servers[name] = next.raw;
+    changed = true;
+  }
+  return changed;
+}
+
 export function ensurePhoneMcp() {
+  ensureMobileMcp();
+}
+
+export function ensureMobileMcp() {
   const file = userMcpPath();
   const data = readMcpFile(file);
   const script = path.join(webDir(), "scripts", "browser-mcp.mjs");
-  if (!existsSync(script)) return;
-  const next = builtinPhoneServer();
-  const prev = data.servers[PHONE_MCP_NAME];
-  const same =
-    prev &&
-    prev.command === next.command &&
-    JSON.stringify(prev.args ?? []) === JSON.stringify(next.args ?? []) &&
-    JSON.stringify(prev.env ?? {}) === JSON.stringify(next.env ?? {});
-  if (same) return;
-  data.servers[PHONE_MCP_NAME] =
-    prev?.disabled === true ? { ...next, disabled: true } : next;
-  writeMcpFile(file, data);
+  let changed = false;
+  if (existsSync(script)) {
+    const next = builtinMobileServer();
+    const legacy = data.servers[LEGACY_PHONE_MCP_NAME];
+    if (legacy && !data.servers[MOBILE_MCP_NAME]) {
+      data.servers[MOBILE_MCP_NAME] = { ...legacy, ...next, disabled: legacy.disabled };
+      changed = true;
+    }
+    for (const id of [MOBILE_MCP_NAME, LEGACY_PHONE_MCP_NAME]) {
+      const prev = data.servers[id];
+      const same =
+        prev &&
+        prev.command === next.command &&
+        JSON.stringify(prev.args ?? []) === JSON.stringify(next.args ?? []) &&
+        JSON.stringify(prev.env ?? {}) === JSON.stringify(next.env ?? {});
+      if (!same) {
+        data.servers[id] = prev?.disabled === true ? { ...next, disabled: true } : next;
+        changed = true;
+      }
+    }
+  }
+  if (ensureSerenaForPhoneWorkspace(data)) changed = true;
+  if (changed) writeMcpFile(file, data);
+
+  const projectFile = projectMcpPath();
+  if (projectFile && existsSync(projectFile)) {
+    const project = readMcpFile(projectFile);
+    if (ensureSerenaForPhoneWorkspace(project)) writeMcpFile(projectFile, project);
+  }
 }
 
 export function listCursorMcp() {
@@ -221,7 +299,7 @@ export function toggleCursorMcp(scope: McpScope, id: string, enabled: boolean) {
 }
 
 export function removeCursorMcp(scope: McpScope, id: string) {
-  if (id === PHONE_MCP_NAME && scope === "user") throw new Error("cursor-phone не можна видалити");
+  if (isBuiltinMobileMcp(id) && scope === "user") throw new Error("cursor-mobile не можна видалити");
   const file = scope === "user" ? userMcpPath() : projectMcpPath();
   if (!file) throw new Error("Немає проєктного mcp.json");
   const data = readMcpFile(file);
@@ -265,12 +343,12 @@ export function mcpRosterText() {
   try {
     const list = listCursorMcp();
     if (!list.servers.length) {
-      return "[Cursor Phone MCP]\nNo servers in mcp.json.";
+      return "[Cursor Mobile MCP]\nNo servers in mcp.json.";
     }
     return [
-      "[Cursor Phone MCP — ~/.cursor/mcp.json and project .cursor/mcp.json]",
+      "[Cursor Mobile MCP — ~/.cursor/mcp.json and project .cursor/mcp.json]",
       ...list.servers.map(
-        (row) => `${row.scope}:${row.id} ${row.enabled ? "on" : "off"}${row.builtin ? " (phone)" : ""}`,
+        (row) => `${row.scope}:${row.id} ${row.enabled ? "on" : "off"}${row.builtin ? " (mobile)" : ""}`,
       ),
     ].join("\n");
   } catch {

@@ -19,7 +19,7 @@ const TOOLS = [
   {
     name: "open_page",
     description:
-      "Open a page in the user's Cursor Phone browser tab. Use for sites, local servers, and MCP web UIs (Serena dashboard, MCP Inspector). Never use the system browser. Pass an absolute http(s) URL or a host such as localhost:24282.",
+      "Open a page in the user's Cursor Mobile browser tab. Use for sites, local servers, and MCP web UIs (Serena dashboard, MCP Inspector). Never use the system browser. Pass an absolute http(s) URL or a host such as localhost:24282.",
     inputSchema: {
       type: "object",
       properties: {
@@ -35,13 +35,13 @@ const TOOLS = [
   {
     name: "list_terminals",
     description:
-      "List the Cursor Phone in-app Terminal tabs (user shells, the Cursor CLI agent shell, and agent command tabs). Do not look at Cursor Desktop ~/.cursor/projects/*/terminals.",
+      "List the Cursor Mobile in-app Terminal tabs (user shells, the Cursor CLI agent shell, and agent command tabs). Do not look at Cursor Desktop ~/.cursor/projects/*/terminals.",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "read_terminal",
     description:
-      "Read recent output from a Cursor Phone Terminal tab. Omit id to read every open tab.",
+      "Read recent output from a Cursor Mobile Terminal tab. Omit id to read every open tab.",
     inputSchema: {
       type: "object",
       properties: {
@@ -52,7 +52,7 @@ const TOOLS = [
   {
     name: "send_terminal",
     description:
-      "Type into a Cursor Phone Terminal tab. Omit id for the first running user shell. The agent shell tab is read-only.",
+      "Type into a Cursor Mobile Terminal tab. Omit id for the first running user shell. The agent shell tab is read-only.",
     inputSchema: {
       type: "object",
       properties: {
@@ -77,7 +77,7 @@ function formatTerminals(
   withOutput: boolean,
 ) {
   if (terminals.length === 0) {
-    return "No Cursor Phone Terminal tabs are open.";
+    return "No Cursor Mobile Terminal tabs are open.";
   }
   return terminals
     .map((item) => {
@@ -123,7 +123,7 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<To
       typeof args.id === "string" && args.id.trim() ? args.id.trim() : undefined,
       args.submit !== false,
     );
-    return { content: [{ type: "text", text: `Typed into Cursor Phone terminal id=${id}.` }] };
+    return { content: [{ type: "text", text: `Typed into Cursor Mobile terminal id=${id}.` }] };
   }
   return toolError("Unknown tool");
 }
@@ -138,7 +138,7 @@ export async function handlePhoneMcp(message: Rpc) {
     return ok(id, {
       protocolVersion: requested || "2025-03-26",
       capabilities: { tools: { listChanged: false } },
-      serverInfo: { name: "cursor-phone", version: "1.2.0" },
+      serverInfo: { name: "cursor-mobile", version: "1.2.0" },
     });
   }
   if (method === "tools/list") return ok(id, { tools: TOOLS });

@@ -205,6 +205,11 @@ export async function readSlashCatalog(): Promise<SessionCommand[]> {
   return inflight;
 }
 
+export function invalidateSlashCatalog() {
+  cache = null;
+  inflight = null;
+}
+
 export function skillPrompt(name: string, file: string, args: string) {
   const visible = `/${name}${args ? ` ${args}` : ""}`;
   return [

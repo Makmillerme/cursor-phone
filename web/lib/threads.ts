@@ -11,7 +11,7 @@ import {
   phoneThreadListCacheFile,
   requireWorkspace,
 } from "@/lib/runtime-config";
-import { readMessages, removeMessages } from "@/lib/transcript";
+import { readMessages, removeMessages, renameMessages } from "@/lib/transcript";
 
 export type Thread = {
   id: string;
@@ -192,7 +192,17 @@ async function listThreadSummaries(): Promise<Thread[]> {
     });
   }
 
-  return [...merged.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1)).slice(0, 80);
+  return [...merged.values()]
+    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
+    .slice(0, 80)
+    .map((thread) => ({
+      id: thread.id,
+      title: thread.title || titleFrom(thread.prompts[0] ?? ""),
+      updatedAt: thread.updatedAt,
+      // List payload stays light — full prompts/messages load via GET ?id=
+      prompts: [] as string[],
+      messages: [] as Thread["messages"],
+    }));
 }
 
 type ThreadListCache = {
@@ -336,29 +346,114 @@ async function attachMessages(thread: Thread): Promise<Thread> {
   return { ...thread, messages };
 }
 
+function upsertCachedThread(thread: Thread) {
+  const slot = threadListCache();
+  const key = slot.key || requireWorkspace();
+  const next = [
+    { ...thread, messages: [] as TranscriptMessage[] },
+    ...slot.value.filter((item) => item.id !== thread.id),
+  ].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+  slot.key = key;
+  slot.value = next;
+  slot.hasValue = true;
+  slot.at = Date.now();
+  slot.generation += 1;
+  slot.inflight = null;
+  writeThreadListSnapshot(key, next);
+}
+
+export async function touchThread(id: string, title = "Новий тред") {
+  if (!id || !/^[0-9a-f-]{36}$/i.test(id)) return;
+  if ((await readDeleted()).includes(id)) return;
+  const threads = await readPhoneThreads();
+  const existing = threads.find((thread) => thread.id === id);
+  if (existing) {
+    upsertCachedThread(existing);
+    return existing;
+  }
+  const row: Thread = {
+    id,
+    title: title.trim() || "Новий тред",
+    updatedAt: new Date().toISOString(),
+    prompts: [],
+    messages: [],
+  };
+  threads.unshift(row);
+  const store = storeFile();
+  await mkdir(path.dirname(store), { recursive: true });
+  await writeFile(store, JSON.stringify(threads.slice(0, 80), null, 2));
+  upsertCachedThread(row);
+  return row;
+}
+
+export async function renameThread(from: string, to: string) {
+  if (!from || !to || from === to) return;
+  if (!/^[0-9a-f-]{36}$/i.test(from) || !/^[0-9a-f-]{36}$/i.test(to)) return;
+  if ((await readDeleted()).includes(to)) return;
+  const threads = await readPhoneThreads();
+  const source = threads.find((thread) => thread.id === from);
+  const without = threads.filter((thread) => thread.id !== from && thread.id !== to);
+  const row: Thread = source
+    ? { ...source, id: to }
+    : {
+        id: to,
+        title: "Новий тред",
+        updatedAt: new Date().toISOString(),
+        prompts: [],
+        messages: [],
+      };
+  without.unshift(row);
+  const store = storeFile();
+  await mkdir(path.dirname(store), { recursive: true });
+  await writeFile(store, JSON.stringify(without.slice(0, 80), null, 2));
+  await renameMessages(from, to);
+  const deleted = await readDeleted();
+  if (deleted.includes(from)) {
+    await writeFile(
+      tombstoneFile(),
+      JSON.stringify(deleted.filter((id) => id !== from).slice(-200), null, 2),
+    );
+  }
+  const slot = threadListCache();
+  slot.value = slot.value
+    .filter((thread) => thread.id !== from)
+    .map((thread) => (thread.id === to ? { ...row, messages: [] } : thread));
+  if (!slot.value.some((thread) => thread.id === to)) {
+    slot.value = [{ ...row, messages: [] }, ...slot.value];
+  }
+  slot.hasValue = true;
+  slot.at = Date.now();
+  slot.generation += 1;
+  slot.inflight = null;
+  if (slot.key) writeThreadListSnapshot(slot.key, slot.value);
+}
+
 export async function rememberThread(id: string, prompt: string) {
   if (!id || !prompt.trim()) return;
   if ((await readDeleted()).includes(id)) return;
   const threads = await readPhoneThreads();
   const now = new Date().toISOString();
   const found = threads.find((thread) => thread.id === id);
+  let row: Thread;
   if (found) {
     found.prompts.push(prompt.trim());
     found.updatedAt = now;
     if (!found.title || found.title === "Новий тред") found.title = titleFrom(prompt);
+    row = found;
   } else {
-    threads.unshift({
+    row = {
       id,
       title: titleFrom(prompt),
       updatedAt: now,
       prompts: [prompt.trim()],
       messages: [],
-    });
+    };
+    threads.unshift(row);
   }
   const store = storeFile();
   await mkdir(path.dirname(store), { recursive: true });
   await writeFile(store, JSON.stringify(threads.slice(0, 80), null, 2));
-  invalidateThreadList();
+  upsertCachedThread(row);
 }
 
 export async function promptsFor(id: string) {
@@ -366,10 +461,25 @@ export async function promptsFor(id: string) {
   return thread?.prompts ?? [];
 }
 
+function pidAlive(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** True only when Cursor TUI still holds this session with a live process. */
 async function openInTui(id: string) {
   try {
-    const rows = JSON.parse(await readFile(ACTIVE, "utf8")) as { session_id?: string }[];
-    return Array.isArray(rows) && rows.some((row) => row.session_id === id);
+    const rows = JSON.parse(await readFile(ACTIVE, "utf8")) as unknown;
+    if (!Array.isArray(rows)) return false;
+    return rows.some((item) => {
+      if (!item || typeof item !== "object") return false;
+      const row = item as { session_id?: unknown; pid?: unknown };
+      return row.session_id === id && typeof row.pid === "number" && pidAlive(row.pid);
+    });
   } catch {
     return false;
   }

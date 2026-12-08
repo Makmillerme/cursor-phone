@@ -1,7 +1,10 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
 
+import { killHost } from "@/lib/acp-host";
+import { stopAllSessions } from "@/lib/agent-session";
 import { recordGuiChange } from "@/lib/phone-change-log";
+import { closeAllPtys } from "@/lib/pty-hub";
 import { workspaceSuggestion } from "@/lib/runtime-config";
 import { probeSsh } from "@/lib/ssh";
 import {
@@ -11,6 +14,12 @@ import {
   setSshWorkspace,
   targetLabel,
 } from "@/lib/workspace-target";
+
+function resetRuntimeForWorkspace() {
+  stopAllSessions();
+  killHost();
+  closeAllPtys();
+}
 
 export async function GET() {
   const target = getWorkspaceTarget();
@@ -39,6 +48,7 @@ export async function POST(request: Request) {
         identity: typeof body.identity === "string" ? body.identity : null,
         cwd: String(body.cwd ?? ""),
       });
+      resetRuntimeForWorkspace();
       recordGuiChange("workspace", `ssh ${target.user}@${target.host}:${target.cwd}`);
       const probe = await probeSsh(target);
       if (!probe.agentInstalled) {
@@ -81,6 +91,7 @@ export async function POST(request: Request) {
       return Response.json({ error: "Це не директорія" }, { status: 400 });
     }
     const target = setLocalWorkspace(resolved);
+    resetRuntimeForWorkspace();
     recordGuiChange("workspace", `local ${target.path}`);
     return Response.json({
       workspace: target.path,
@@ -96,6 +107,7 @@ export async function POST(request: Request) {
 
 export async function DELETE() {
   clearWorkspaceTarget();
+  resetRuntimeForWorkspace();
   recordGuiChange("workspace", "cleared");
   return Response.json({ workspace: null, target: null });
 }

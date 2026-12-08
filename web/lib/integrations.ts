@@ -34,7 +34,7 @@ export function integrationStatus() {
 
 export async function connectGithub(token: string) {
   const response = await fetch("https://api.github.com/user", {
-    headers: { Authorization: `Bearer ${token}`, "User-Agent": "cursor-phone" },
+    headers: { Authorization: `Bearer ${token}`, "User-Agent": "cursor-mobile" },
     cache: "no-store",
   });
   if (!response.ok) throw new Error("GitHub відхилив токен");

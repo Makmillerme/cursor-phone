@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
+import { mobileEnv, mobileHomeDir, mobileStateDir } from "@/lib/mobile-env";
 import {
   clearWorkspaceTarget,
   getWorkspaceTarget,
@@ -11,22 +11,21 @@ import {
 } from "@/lib/workspace-target";
 
 function env(name: string) {
-  const value = process.env[name]?.trim();
-  return value ? value : null;
+  return mobileEnv(name);
 }
 
 function homeDir() {
-  return env("CURSOR_PHONE_HOME") ?? env("HOME") ?? os.homedir();
+  return mobileHomeDir();
 }
 
 /** App state: transcripts, pid files, local thread store. */
 export function stateDir() {
-  return env("CURSOR_PHONE_STATE") ?? path.join(homeDir(), ".cursor-phone");
+  return mobileStateDir();
 }
 
 /** Suggested start path for the workspace picker (env or home). */
 export function workspaceSuggestion() {
-  const forced = env("CURSOR_PHONE_WORKSPACE");
+  const forced = mobileEnv("CURSOR_MOBILE_WORKSPACE", "CURSOR_PHONE_WORKSPACE");
   if (forced) return path.resolve(forced);
   return homeDir();
 }
@@ -44,10 +43,10 @@ export function clearActiveWorkspace() {
   clearWorkspaceTarget();
 }
 
-/** Project checkout root (phone: /root/cursor-phone). */
+/** Project checkout root (mobile app sources). */
 export function projectRoot() {
   return (
-    env("CURSOR_PHONE_ROOT") ??
+    mobileEnv("CURSOR_MOBILE_ROOT", "CURSOR_PHONE_ROOT") ??
     path.resolve(process.cwd(), process.cwd().endsWith(`${path.sep}web`) ? ".." : ".")
   );
 }
@@ -70,17 +69,21 @@ function workspaceStateDir() {
   return path.join(stateDir(), "workspaces", key);
 }
 
+export function checkpointsRoot() {
+  return path.join(workspaceStateDir(), "checkpoints");
+}
+
 export function webDir() {
-  return env("CURSOR_PHONE_WEB") ?? path.join(projectRoot(), "web");
+  return mobileEnv("CURSOR_MOBILE_WEB", "CURSOR_PHONE_WEB") ?? path.join(projectRoot(), "web");
 }
 
 export function ptyHostPath() {
-  return env("CURSOR_PHONE_PTY_HOST") ?? path.join(webDir(), "pty-host.py");
+  return mobileEnv("CURSOR_MOBILE_PTY_HOST", "CURSOR_PHONE_PTY_HOST") ?? path.join(webDir(), "pty-host.py");
 }
 
 /** Optional override for the interactive shell used by the Terminal tab. */
 export function shellOverride() {
-  return env("CURSOR_PHONE_SHELL");
+  return mobileEnv("CURSOR_MOBILE_SHELL", "CURSOR_PHONE_SHELL");
 }
 
 export function agentBin() {

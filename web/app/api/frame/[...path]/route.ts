@@ -33,13 +33,13 @@ function isGoogle(target: URL) {
 }
 
 function handoff(target: URL) {
-  if (youtubeEmbed(target.toString())) return bridge({ type: "cursor-phone-browse", url: target.toString() });
+  if (youtubeEmbed(target.toString())) return bridge({ type: "cursor-mobile-browse", url: target.toString() });
   if (!isGoogle(target)) return null;
   if (target.pathname === "/url" || target.pathname === "/imgres") {
     const dest = target.searchParams.get("q") || target.searchParams.get("url") || target.searchParams.get("imgurl");
     if (dest && /^https?:\/\//i.test(dest)) {
       try {
-        return bridge({ type: "cursor-phone-browse", url: new URL(dest).toString() });
+        return bridge({ type: "cursor-mobile-browse", url: new URL(dest).toString() });
       } catch {
         return null;
       }
@@ -47,7 +47,7 @@ function handoff(target: URL) {
   }
   if (target.pathname === "/search" || target.pathname === "/webhp") {
     const query = target.searchParams.get("q")?.trim() ?? "";
-    if (query) return bridge({ type: "cursor-phone-search", query: query.slice(0, 180) });
+    if (query) return bridge({ type: "cursor-mobile-search", query: query.slice(0, 180) });
   }
   return null;
 }
@@ -98,7 +98,7 @@ var host=${host};
 document.getElementById("host").textContent=host;
 document.getElementById("open").href=url;
 document.getElementById("retry").onclick=function(){location.reload();};
-try{parent.postMessage({type:"cursor-phone-blocked",url:url,reason:"bot-challenge"},location.origin);}catch(e){}
+try{parent.postMessage({type:"cursor-mobile-blocked",url:url,reason:"bot-challenge"},location.origin);}catch(e){}
 </script></body></html>`;
   return new Response(html, {
     status: 200,

@@ -1,18 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
-function env(name: string) {
-  const value = process.env[name]?.trim();
-  return value ? value : null;
-}
-
-function homeDir() {
-  return env("CURSOR_PHONE_HOME") ?? env("HOME") ?? os.homedir();
-}
+import { mobileStateDir } from "@/lib/mobile-env";
 
 function stateDir() {
-  return env("CURSOR_PHONE_STATE") ?? path.join(homeDir(), ".cursor-phone");
+  return mobileStateDir();
 }
 
 export type LocalTarget = { kind: "local"; path: string };

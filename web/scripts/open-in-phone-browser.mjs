@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const api = (process.env.CURSOR_PHONE_API || "http://127.0.0.1:3000").replace(/\/+$/, "");
+const api = (process.env.CURSOR_MOBILE_API || process.env.CURSOR_PHONE_API || "http://127.0.0.1:3000").replace(/\/+$/, "");
 
 function pickUrl(argv) {
   for (const arg of argv) {

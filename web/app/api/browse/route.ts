@@ -5,7 +5,7 @@ import path from "node:path";
 import { publishBrowser } from "@/lib/browser-hub";
 import { phoneBrowserEnv } from "@/lib/phone-browser-env";
 import { localServerUrls } from "@/lib/local-url";
-import { getActiveWorkspace, projectRoot, serenaDashboardScript, serenaPython, stateDir } from "@/lib/runtime-config";
+import { getActiveWorkspace, serenaDashboardScript, serenaPython, stateDir } from "@/lib/runtime-config";
 
 const DIR = stateDir();
 const URL_FILE = path.join(DIR, "serena-dashboard.url");
@@ -69,8 +69,10 @@ async function ensure() {
           ...process.env,
           ...phoneBrowserEnv(),
           SERENA_USAGE_REPORTING: "false",
+          CURSOR_MOBILE_STATE: DIR,
           CURSOR_PHONE_STATE: DIR,
-          CURSOR_PHONE_PROJECT: getActiveWorkspace() || projectRoot(),
+          CURSOR_MOBILE_PROJECT: getActiveWorkspace() || "",
+          CURSOR_PHONE_PROJECT: getActiveWorkspace() || "",
         },
       });
       child.unref();
@@ -83,6 +85,12 @@ async function ensure() {
 }
 
 export async function POST() {
+  if (!getActiveWorkspace()) {
+    return Response.json(
+      { error: "Спочатку обери робочу папку проєкту в Cursor Mobile" },
+      { status: 400 },
+    );
+  }
   try {
     await ensure();
   } catch (error) {
@@ -92,12 +100,14 @@ export async function POST() {
 
   for (let attempt = 0; attempt < 40; attempt += 1) {
     const ready = await readReady();
-    if (ready && "url" in ready) {
+    if (ready && "url" in ready && typeof ready.url === "string" && ready.url) {
       const url = localServerUrls(ready.url)[0] || ready.url;
       publishBrowser({ url, reveal: true });
       return Response.json({ url });
     }
-    if (ready && "error" in ready) return Response.json({ error: ready.error }, { status: 500 });
+    if (ready && "error" in ready && typeof ready.error === "string") {
+      return Response.json({ error: ready.error }, { status: 500 });
+    }
     await sleep(500);
   }
   return Response.json({ error: "Serena ще не відкрила дашборд" }, { status: 504 });

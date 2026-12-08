@@ -99,6 +99,35 @@ export async function readRemoteFile(
   };
 }
 
+export async function readRemoteMedia(target: SshTarget, relativePath: string, maxBytes = 8_000_000) {
+  const resolved = resolveRemotePath(target, relativePath);
+  const script = [
+    `python3 - <<'PY'`,
+    `import base64, json, os`,
+    `path=${JSON.stringify(resolved.absolute)}`,
+    `root=${JSON.stringify(target.cwd)}`,
+    `size=os.path.getsize(path)`,
+    `rel=os.path.relpath(path, root).replace('\\','/')`,
+    `if size>${maxBytes}:`,
+    `  print(json.dumps({'error':'too-large','size':size})); raise SystemExit`,
+    `data=base64.b64encode(open(path,'rb').read()).decode('ascii')`,
+    `print(json.dumps({'path':rel,'absolute':path,'base64':data,'size':size}))`,
+    `PY`,
+  ].join("\n");
+  const result = await runSsh(target, remoteCdCommand(target.cwd, script), { timeoutMs: 60_000 });
+  if (result.code !== 0) {
+    throw new Error((result.stderr || result.stdout || "Не вдалося прочитати медіа").trim().slice(0, 400));
+  }
+  const line = result.stdout.trim().split(/\r?\n/).filter(Boolean).at(-1) || "{}";
+  const parsed = JSON.parse(line) as { error?: string; base64?: string; absolute?: string; path?: string };
+  if (parsed.error || !parsed.base64) throw new Error("Файл завеликий або недоступний");
+  return {
+    path: parsed.path || resolved.relative,
+    absolute: parsed.absolute || resolved.absolute,
+    bytes: Buffer.from(parsed.base64, "base64"),
+  };
+}
+
 export async function readRemoteTextAbsolute(target: SshTarget, absolute: string) {
   assertInside(target.cwd, absolute);
   const result = await runSsh(target, `python3 -c ${shellQuote(`print(open(${JSON.stringify(absolute)},encoding="utf-8").read())`)}`, {

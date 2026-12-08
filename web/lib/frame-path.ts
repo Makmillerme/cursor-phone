@@ -323,7 +323,7 @@ document.addEventListener("click",function(event){
   var browse=node.getAttribute("data-browse");
   if(browse){
     event.preventDefault();
-    try{parent.postMessage({type:"cursor-phone-browse",url:browse},new URL(realHref()).origin);}catch(e){}
+    try{parent.postMessage({type:"cursor-mobile-browse",url:browse},new URL(realHref()).origin);}catch(e){}
     return;
   }
   var href=node.getAttribute("href");

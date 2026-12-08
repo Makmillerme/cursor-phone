@@ -194,17 +194,17 @@ export function SetupWizard({ onReady }: { onReady: () => void }) {
   return (
     <div className="mx-auto flex w-full max-w-lg min-h-0 flex-1 flex-col overflow-hidden bg-background">
       <div className="flex flex-col gap-2 border-b px-4 py-4 pt-[max(1rem,env(safe-area-inset-top))]">
-        <p className="font-mono text-xs text-muted-foreground">{t("setup.kicker")}</p>
-        <h1 className="font-mono text-base font-semibold">{t("setup.title")}</h1>
-        <p className="font-mono text-xs text-muted-foreground">
+        <p className="text-xs text-muted-foreground">{t("setup.kicker")}</p>
+        <h1 className="text-base font-semibold">{t("setup.title")}</h1>
+        <p className="text-xs text-muted-foreground">
           {t("setup.step", { step: Math.min(step, 3) })}
         </p>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-4">
         <div className="rounded-xl border bg-card p-4">
-          <p className="font-mono text-xs text-muted-foreground">{t("setup.cliLabel")}</p>
-          <p className="mt-1 font-mono text-sm">{cliCaption}</p>
+          <p className="text-xs text-muted-foreground">{t("setup.cliLabel")}</p>
+          <p className="mt-1 text-sm">{cliCaption}</p>
           {cliBusy ? (
             <div className="mt-3 flex flex-col gap-2">
               <Progress
@@ -212,7 +212,7 @@ export function SetupWizard({ onReady }: { onReady: () => void }) {
                 aria-label={t("setup.progress")}
                 className="h-2 bg-white/15 [&_[data-slot=progress-indicator]]:bg-white"
               />
-              <p className="font-mono text-[11px] text-muted-foreground">
+              <p className="text-[11px] text-muted-foreground">
                 {cliBusy === "check"
                   ? t("setup.checking")
                   : cliBusy === "update"
@@ -240,8 +240,8 @@ export function SetupWizard({ onReady }: { onReady: () => void }) {
         </div>
 
         <div className="rounded-xl border bg-card p-4">
-          <p className="font-mono text-xs text-muted-foreground">{t("setup.containerLabel")}</p>
-          <p className="mt-1 font-mono text-sm">{info.container.message}</p>
+          <p className="text-xs text-muted-foreground">{t("setup.containerLabel")}</p>
+          <p className="mt-1 text-sm">{info.container.message}</p>
           <Button
             className="mt-3"
             variant={info.container.acknowledged ? "secondary" : "default"}
@@ -253,8 +253,8 @@ export function SetupWizard({ onReady }: { onReady: () => void }) {
         </div>
 
         <div className="rounded-xl border bg-card p-4">
-          <p className="font-mono text-xs text-muted-foreground">{t("setup.accountLabel")}</p>
-          <p className="mt-1 font-mono text-sm">
+          <p className="text-xs text-muted-foreground">{t("setup.accountLabel")}</p>
+          <p className="mt-1 text-sm">
             {info.auth.loggedIn ? t("setup.loggedIn", { email: info.auth.email || "" }) : t("setup.needLogin")}
           </p>
           <Button

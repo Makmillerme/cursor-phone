@@ -1,5 +1,6 @@
 import { acpUpdateLog } from "@/lib/acp-host";
 import {
+  ensureAgentShell,
   listPtys,
   openPty,
   ptyClose,
@@ -32,6 +33,10 @@ export async function POST(request: Request) {
       return Response.json({ id });
     }
     if (body.action === "list") {
+      return Response.json({ terminals: listPtys() });
+    }
+    if (body.action === "ensure-shell") {
+      ensureAgentShell();
       return Response.json({ terminals: listPtys() });
     }
     if (body.action === "send") {

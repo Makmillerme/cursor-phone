@@ -1,7 +1,7 @@
 #!/bin/sh
 DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 PARENT=$(CDPATH= cd -- "$DIR/.." && pwd)
-NODE="${CURSOR_PHONE_NODE:-node}"
+NODE="${CURSOR_MOBILE_NODE:-${CURSOR_PHONE_NODE:-node}}"
 NAME=$(basename "$0")
 for arg in "$@"; do
   case "$arg" in

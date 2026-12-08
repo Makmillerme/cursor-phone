@@ -48,8 +48,8 @@ export function guiChangeContext() {
   const rows = load().slice(-20);
   if (!rows.length) return "";
   return [
-    "[Cursor Phone GUI — user changes]",
-    "The user changed the Phone environment by hand (settings, MCP, files, workspace). These are facts for this session.",
+    "[Cursor Mobile GUI — user changes]",
+    "The user changed the Mobile environment by hand (settings, MCP, files, workspace). These are facts for this session.",
     ...rows.map((row) => {
       const time = new Date(row.at).toISOString().slice(11, 19);
       return `- ${time} ${row.kind}: ${row.summary}`;

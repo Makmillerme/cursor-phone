@@ -1,8 +1,9 @@
 "use client";
 
+import { cn } from "cn";
 import {
   CheckIcon,
-  ChevronLeftIcon,
+  ChevronRightIcon,
   CopyIcon,
   FileIcon,
   FolderIcon,
@@ -21,11 +22,18 @@ import {
   dropDir,
   loadDir,
   peekDir,
+  refreshCachedDirs,
   resetSheetData,
   subscribeDir,
   type CachedDirectory,
 } from "@/lib/sheet-data";
+import type { MessageKey } from "@/lib/i18n";
 import { Button } from "@/components/ui/button";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
@@ -40,7 +48,11 @@ import {
 
 type Item = { name: string; kind: "dir" | "file" };
 
-type Directory = CachedDirectory;
+type EditorState = {
+  op: "create-file" | "create-dir" | "rename";
+  path: string;
+  value: string;
+};
 
 function NameForm({
   value,
@@ -77,17 +89,331 @@ function NameForm({
             if (value.trim()) onSubmit();
           }
         }}
-        className="h-9 min-w-0 flex-1 font-mono text-sm"
+        className="h-7 min-w-0 flex-1 text-xs"
       />
-      <Button type="button" size="icon" className="size-8 shrink-0" disabled={!value.trim()} onClick={onSubmit}>
-        <CheckIcon className="size-4" />
+      <Button type="button" size="icon" className="size-7 shrink-0" disabled={!value.trim()} onClick={onSubmit}>
+        <CheckIcon className="size-3.5" />
         <span className="sr-only">{ok}</span>
       </Button>
-      <Button type="button" variant="ghost" size="icon" className="size-8 shrink-0" onClick={onCancel}>
-        <XIcon className="size-4" />
+      <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0" onClick={onCancel}>
+        <XIcon className="size-3.5" />
         <span className="sr-only">{cancel}</span>
       </Button>
     </div>
+  );
+}
+
+function joinPath(parent: string, name: string) {
+  return parent ? `${parent}/${name}` : name;
+}
+
+function CreateRow({
+  editor,
+  depth,
+  onChange,
+  onSubmit,
+  onCancel,
+  t,
+}: {
+  editor: EditorState;
+  depth: number;
+  onChange: (value: string) => void;
+  onSubmit: () => void;
+  onCancel: () => void;
+  t: (key: MessageKey) => string;
+}) {
+  return (
+    <div
+      className="flex items-center gap-1 py-0.5 pr-1"
+      style={{ paddingLeft: `${8 + depth * 12}px` }}
+    >
+      {editor.op === "create-dir" ? (
+        <FolderPlusIcon className="size-3.5 shrink-0 text-muted-foreground" />
+      ) : (
+        <FilePlusIcon className="size-3.5 shrink-0 text-muted-foreground" />
+      )}
+      <NameForm
+        value={editor.value}
+        placeholder={editor.op === "create-dir" ? t("files.folderName") : t("files.fileName")}
+        onChange={onChange}
+        onSubmit={onSubmit}
+        onCancel={onCancel}
+        ok={t("files.ok")}
+        cancel={t("files.cancel")}
+      />
+    </div>
+  );
+}
+
+function FileRow({
+  path,
+  name,
+  depth,
+  selected,
+  editor,
+  onSelect,
+  onOpen,
+  onRename,
+  onEditorChange,
+  onEditorSubmit,
+  onEditorCancel,
+  renameLabel,
+  ok,
+  cancel,
+  newName,
+}: {
+  path: string;
+  name: string;
+  depth: number;
+  selected: boolean;
+  editor: EditorState | null;
+  onSelect: () => void;
+  onOpen: () => void;
+  onRename: () => void;
+  onEditorChange: (value: string) => void;
+  onEditorSubmit: () => void;
+  onEditorCancel: () => void;
+  renameLabel: string;
+  ok: string;
+  cancel: string;
+  newName: string;
+}) {
+  const renaming = editor?.op === "rename" && editor.path === path;
+  if (renaming && editor) {
+    return (
+      <div
+        className="flex items-center gap-1 py-0.5 pr-1"
+        style={{ paddingLeft: `${8 + depth * 12}px` }}
+      >
+        <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
+        <NameForm
+          value={editor.value}
+          placeholder={newName}
+          onChange={onEditorChange}
+          onSubmit={onEditorSubmit}
+          onCancel={onEditorCancel}
+          ok={ok}
+          cancel={cancel}
+        />
+      </div>
+    );
+  }
+  return (
+    <div
+      className={cn("group flex items-center gap-0.5 py-0.5 pr-1", selected && "bg-muted")}
+      style={{ paddingLeft: `${8 + depth * 12}px` }}
+    >
+      <Button
+        type="button"
+        variant="ghost"
+        className="h-7 min-w-0 flex-1 justify-start gap-1.5 rounded-md px-1.5 text-xs"
+        onClick={() => {
+          onSelect();
+          onOpen();
+        }}
+      >
+        <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 truncate text-left" title={name}>
+          {name}
+        </span>
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        className="size-7 shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+        onClick={onRename}
+      >
+        <PencilIcon className="size-3.5" />
+        <span className="sr-only">{renameLabel}</span>
+      </Button>
+    </div>
+  );
+}
+
+function DirNode({
+  path,
+  name,
+  depth,
+  selectedPath,
+  editor,
+  onSelectPath,
+  onOpenFile,
+  setEditor,
+  submitEditor,
+  t,
+}: {
+  path: string;
+  name: string;
+  depth: number;
+  selectedPath: string;
+  editor: EditorState | null;
+  onSelectPath: (path: string) => void;
+  onOpenFile: (path: string) => void;
+  setEditor: (next: EditorState | null) => void;
+  submitEditor: () => void;
+  t: (key: MessageKey) => string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [dir, setDir] = useState<CachedDirectory | null>(() => peekDir(path));
+  const [loading, setLoading] = useState(false);
+  const selected = selectedPath === path;
+  const renaming = editor?.op === "rename" && editor.path === path;
+
+  useEffect(() => subscribeDir((p, next) => {
+    if (p === path) setDir(next);
+  }), [path]);
+
+  useEffect(() => {
+    if (editor && editor.op !== "rename" && editor.path === path) setExpanded(true);
+  }, [editor, path]);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const cached = peekDir(path);
+    if (cached) {
+      setDir(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+    void loadDir(path, true)
+      .then((body) => setDir(body))
+      .catch(() => toast.error(t("files.openItemFail")))
+      .finally(() => setLoading(false));
+  }, [expanded, path, t]);
+
+  if (renaming && editor) {
+    return (
+      <div
+        className="flex items-center gap-1 py-0.5 pr-1"
+        style={{ paddingLeft: `${8 + depth * 12}px` }}
+      >
+        <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
+        <NameForm
+          value={editor.value}
+          placeholder={t("files.newName")}
+          onChange={(value) => setEditor({ ...editor, value })}
+          onSubmit={() => void submitEditor()}
+          onCancel={() => setEditor(null)}
+          ok={t("files.ok")}
+          cancel={t("files.cancel")}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <Collapsible
+      open={expanded}
+      onOpenChange={(next) => {
+        setExpanded(next);
+        if (next) onSelectPath(path);
+      }}
+    >
+      <div
+        className={cn("group flex items-center gap-0.5 py-0.5 pr-1", selected && "bg-muted")}
+        style={{ paddingLeft: `${8 + depth * 12}px` }}
+      >
+        <CollapsibleTrigger asChild>
+          <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0">
+            <ChevronRightIcon
+              className={cn("size-3.5 text-muted-foreground transition-transform", expanded && "rotate-90")}
+            />
+            <span className="sr-only">{expanded ? "Collapse" : "Expand"}</span>
+          </Button>
+        </CollapsibleTrigger>
+        <Button
+          type="button"
+          variant="ghost"
+          className="h-7 min-w-0 flex-1 justify-start gap-1.5 rounded-md px-1.5 text-xs"
+          onClick={() => {
+            onSelectPath(path);
+            setExpanded(true);
+          }}
+        >
+          <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate text-left" title={name}>
+            {name}
+          </span>
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-7 shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+          onClick={() => setEditor({ op: "rename", path, value: name })}
+        >
+          <PencilIcon className="size-3.5" />
+          <span className="sr-only">{t("files.rename")}</span>
+        </Button>
+      </div>
+      <CollapsibleContent>
+        {loading && !dir ? (
+          <div className="flex items-center gap-2 py-1 text-muted-foreground" style={{ paddingLeft: `${20 + depth * 12}px` }}>
+            <Spinner className="size-3.5" />
+          </div>
+        ) : null}
+        {editor && editor.op !== "rename" && editor.path === path ? (
+          <CreateRow
+            editor={editor}
+            depth={depth + 1}
+            onChange={(value) => setEditor({ ...editor, value })}
+            onSubmit={() => void submitEditor()}
+            onCancel={() => setEditor(null)}
+            t={t}
+          />
+        ) : null}
+        {dir?.items.map((item: Item) => {
+          const childPath = joinPath(path, item.name);
+          if (item.kind === "dir") {
+            return (
+              <DirNode
+                key={childPath}
+                path={childPath}
+                name={item.name}
+                depth={depth + 1}
+                selectedPath={selectedPath}
+                editor={editor}
+                onSelectPath={onSelectPath}
+                onOpenFile={onOpenFile}
+                setEditor={setEditor}
+                submitEditor={submitEditor}
+                t={t}
+              />
+            );
+          }
+          return (
+            <FileRow
+              key={childPath}
+              path={childPath}
+              name={item.name}
+              depth={depth + 1}
+              selected={selectedPath === childPath}
+              editor={editor}
+              onSelect={() => onSelectPath(childPath)}
+              onOpen={() => onOpenFile(childPath)}
+              onRename={() => setEditor({ op: "rename", path: childPath, value: item.name })}
+              onEditorChange={(value) => editor && setEditor({ ...editor, value })}
+              onEditorSubmit={() => void submitEditor()}
+              onEditorCancel={() => setEditor(null)}
+              renameLabel={t("files.rename")}
+              ok={t("files.ok")}
+              cancel={t("files.cancel")}
+              newName={t("files.newName")}
+            />
+          );
+        })}
+        {!loading && dir && dir.items.length === 0 && !(editor && editor.op !== "rename" && editor.path === path) ? (
+          <p
+            className="py-1 text-xs text-muted-foreground"
+            style={{ paddingLeft: `${20 + depth * 12}px` }}
+          >
+            {t("files.empty")}
+          </p>
+        ) : null}
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 
@@ -100,16 +426,13 @@ export function FileSheet({
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const [directory, setDirectory] = useState<Directory | null>(() => peekDir(""));
+  const [root, setRoot] = useState<CachedDirectory | null>(() => peekDir(""));
   const [loading, setLoading] = useState(!peekDir(""));
-  const [editor, setEditor] = useState<{
-    op: "create-file" | "create-dir" | "rename";
-    path: string;
-    value: string;
-  } | null>(null);
+  const [selectedPath, setSelectedPath] = useState("");
+  const [editor, setEditor] = useState<EditorState | null>(null);
 
   async function submitEditor() {
-    if (!editor || !directory) return;
+    if (!editor) return;
     const response = await fetch("/api/files", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -120,34 +443,51 @@ export function FileSheet({
       toast.error(body.error || t("files.opFail"));
       return;
     }
+    const refreshPath =
+      editor.op === "rename"
+        ? editor.path.includes("/")
+          ? editor.path.slice(0, editor.path.lastIndexOf("/"))
+          : ""
+        : editor.path;
     setEditor(null);
-    dropDir(directory.path);
-    await load(directory.path, true);
+    dropDir(refreshPath);
+    await loadDir(refreshPath, true).catch(() => undefined);
+    if (refreshPath !== "") dropDir("");
+    await loadRoot(true);
   }
 
-  async function load(relativePath: string, force = false) {
-    const cached = peekDir(relativePath);
+  async function loadRoot(force = false) {
+    const cached = peekDir("");
     if (cached) {
-      setDirectory(cached);
+      setRoot(cached);
       setLoading(false);
     } else {
       setLoading(true);
     }
     try {
-      const body = await loadDir(relativePath, force);
-      setDirectory(body);
+      const body = await loadDir("", force);
+      setRoot(body);
     } finally {
       setLoading(false);
     }
   }
 
   useEffect(() => subscribeDir((path, next) => {
-    setDirectory((current) => (current && current.path === path ? next : current));
+    if (path === "") setRoot(next);
   }), []);
 
   useEffect(() => {
-    void load("").catch(() => undefined);
+    void loadRoot().catch(() => undefined);
   }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshCachedDirs();
+    const timer = setInterval(() => {
+      void refreshCachedDirs();
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [open]);
 
   function openFile(relativePath: string) {
     setOpen(false);
@@ -155,7 +495,7 @@ export function FileSheet({
   }
 
   async function copyPath() {
-    const value = directory?.absolute;
+    const value = root?.absolute;
     if (!value) return;
     try {
       await navigator.clipboard.writeText(value);
@@ -177,7 +517,21 @@ export function FileSheet({
     }
   }
 
-  const title = directory?.name || t("nav.files");
+  function startCreate(op: "create-file" | "create-dir") {
+    const peeked = selectedPath ? peekDir(selectedPath) : null;
+    const rootDirSelected =
+      !!selectedPath &&
+      !!root?.items.some((item) => item.kind === "dir" && item.name === selectedPath);
+    const createAt =
+      peeked || rootDirSelected
+        ? selectedPath
+        : selectedPath.includes("/")
+          ? selectedPath.slice(0, selectedPath.lastIndexOf("/"))
+          : "";
+    setEditor({ op, path: createAt, value: "" });
+  }
+
+  const title = root?.name || t("nav.files");
 
   return (
     <Sheet
@@ -185,8 +539,7 @@ export function FileSheet({
       onOpenChange={(next) => {
         setOpen(next);
         if (!next) return;
-        const path = directory?.path ?? "";
-        void load(path).catch(() => toast.error(t("files.openFail")));
+        void refreshCachedDirs().catch(() => toast.error(t("files.openFail")));
       }}
     >
       <SheetTrigger asChild>
@@ -197,161 +550,117 @@ export function FileSheet({
       </SheetTrigger>
       <SheetContent side="right" className="flex w-[86%] flex-col gap-0 overflow-hidden p-0 sm:max-w-sm">
         <SheetHeader className="border-b pr-12">
-          <div className="flex min-w-0 items-center gap-1">
-            <SheetTitle className="min-w-0 flex-1 truncate font-mono text-sm">{title}</SheetTitle>
+          <div className="flex min-w-0 items-center gap-0.5">
+            <SheetTitle className="min-w-0 flex-1 truncate text-sm">{title}</SheetTitle>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-8 shrink-0"
+              disabled={!root}
+              onClick={() => startCreate("create-dir")}
+            >
+              <FolderPlusIcon className="size-4" />
+              <span className="sr-only">{t("files.folder")}</span>
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-8 shrink-0"
+              disabled={!root}
+              onClick={() => startCreate("create-file")}
+            >
+              <FilePlusIcon className="size-4" />
+              <span className="sr-only">{t("files.file")}</span>
+            </Button>
             <Button
               type="button"
               variant="ghost"
               size="icon"
               className="size-8 shrink-0"
               onClick={() => void copyPath()}
-              disabled={!directory?.absolute}
+              disabled={!root?.absolute}
             >
               <CopyIcon className="size-4" />
               <span className="sr-only">{t("files.copyPath")}</span>
             </Button>
           </div>
-          <SheetDescription className="truncate font-mono text-xs">
-            {directory?.absolute || "…"}
-          </SheetDescription>
+          <SheetDescription className="sr-only">{root?.absolute || title}</SheetDescription>
         </SheetHeader>
-        {directory && directory.parent !== null ? (
-          <div className="px-2 pt-2">
-            <Button
-              variant="ghost"
-              className="h-9 w-full justify-start rounded-xl px-2"
-              onClick={() =>
-                void load(directory.parent ?? "").catch(() => toast.error(t("files.openFail")))
-              }
-            >
-              <ChevronLeftIcon />
-              {t("files.back")}
-            </Button>
-          </div>
-        ) : null}
-        <div className="flex items-center gap-1 px-2 pt-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            className="rounded-xl"
-            disabled={!directory}
-            onClick={() => directory && setEditor({ op: "create-dir", path: directory.path, value: "" })}
-          >
-            <FolderPlusIcon />
-            {t("files.folder")}
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="rounded-xl"
-            disabled={!directory}
-            onClick={() => directory && setEditor({ op: "create-file", path: directory.path, value: "" })}
-          >
-            <FilePlusIcon />
-            {t("files.file")}
-          </Button>
-        </div>
         <ScrollArea className="min-h-0 flex-1">
-          <div className="flex flex-col gap-0.5 px-2 py-2">
-            {editor && editor.op !== "rename" ? (
-              <div className="flex items-center gap-2 rounded-xl px-2 py-1">
-                {editor.op === "create-dir" ? (
-                  <FolderPlusIcon className="size-4 shrink-0 text-muted-foreground" />
-                ) : (
-                  <FilePlusIcon className="size-4 shrink-0 text-muted-foreground" />
-                )}
-                <NameForm
-                  value={editor.value}
-                  placeholder={editor.op === "create-dir" ? t("files.folderName") : t("files.fileName")}
-                  onChange={(value) => setEditor({ ...editor, value })}
-                  onSubmit={() => void submitEditor().catch(() => toast.error(t("files.opFail")))}
-                  onCancel={() => setEditor(null)}
-                  ok={t("files.ok")}
-                  cancel={t("files.cancel")}
-                />
-              </div>
-            ) : null}
-            {loading && !directory ? (
+          <div className="flex flex-col py-1">
+            {loading && !root ? (
               <div className="flex flex-col items-center gap-2 px-2 py-10 text-muted-foreground">
                 <Spinner />
                 <p className="text-sm">{t("files.loading")}</p>
               </div>
             ) : null}
-            {!loading && directory && directory.items.length === 0 && !(editor && editor.op !== "rename") ? (
+            {editor && editor.op !== "rename" && editor.path === "" ? (
+              <CreateRow
+                editor={editor}
+                depth={0}
+                onChange={(value) => setEditor({ ...editor, value })}
+                onSubmit={() => void submitEditor().catch(() => toast.error(t("files.opFail")))}
+                onCancel={() => setEditor(null)}
+                t={t}
+              />
+            ) : null}
+            {!loading && root && root.items.length === 0 && !(editor && editor.op !== "rename") ? (
               <p className="px-2 py-6 text-center text-sm text-muted-foreground">{t("files.empty")}</p>
             ) : null}
-            {directory?.items.map((item: Item) => {
-              const nextPath = directory.path ? `${directory.path}/${item.name}` : item.name;
-              const renaming = editor?.op === "rename" && editor.path === nextPath;
+            {root?.items.map((item: Item) => {
+              const childPath = item.name;
+              if (item.kind === "dir") {
+                return (
+                  <DirNode
+                    key={childPath}
+                    path={childPath}
+                    name={item.name}
+                    depth={0}
+                    selectedPath={selectedPath}
+                    editor={editor}
+                    onSelectPath={setSelectedPath}
+                    onOpenFile={openFile}
+                    setEditor={setEditor}
+                    submitEditor={() => void submitEditor().catch(() => toast.error(t("files.opFail")))}
+                    t={t}
+                  />
+                );
+              }
               return (
-                <div key={nextPath} className="flex items-center gap-1">
-                  {renaming && editor ? (
-                    <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-1">
-                      {item.kind === "dir" ? (
-                        <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
-                      ) : (
-                        <FileIcon className="size-4 shrink-0 text-muted-foreground" />
-                      )}
-                      <NameForm
-                        value={editor.value}
-                        placeholder={t("files.newName")}
-                        onChange={(value) => setEditor({ ...editor, value })}
-                        onSubmit={() => void submitEditor().catch(() => toast.error(t("files.opFail")))}
-                        onCancel={() => setEditor(null)}
-                        ok={t("files.ok")}
-                        cancel={t("files.cancel")}
-                      />
-                    </div>
-                  ) : (
-                    <>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        className="h-auto min-w-0 flex-1 justify-start gap-2 rounded-xl px-2 py-2"
-                        onClick={() => {
-                          if (item.kind === "dir") {
-                            void load(nextPath).catch(() => toast.error(t("files.openItemFail")));
-                            return;
-                          }
-                          openFile(nextPath);
-                        }}
-                      >
-                        {item.kind === "dir" ? (
-                          <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
-                        ) : (
-                          <FileIcon className="size-4 shrink-0 text-muted-foreground" />
-                        )}
-                        <span className="truncate font-mono text-sm">{item.name}</span>
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="size-8 shrink-0"
-                        onClick={() => setEditor({ op: "rename", path: nextPath, value: item.name })}
-                      >
-                        <PencilIcon className="size-4" />
-                        <span className="sr-only">{t("files.rename")}</span>
-                      </Button>
-                    </>
-                  )}
-                </div>
+                <FileRow
+                  key={childPath}
+                  path={childPath}
+                  name={item.name}
+                  depth={0}
+                  selected={selectedPath === childPath}
+                  editor={editor}
+                  onSelect={() => setSelectedPath(childPath)}
+                  onOpen={() => openFile(childPath)}
+                  onRename={() => setEditor({ op: "rename", path: childPath, value: item.name })}
+                  onEditorChange={(value) => editor && setEditor({ ...editor, value })}
+                  onEditorSubmit={() => void submitEditor().catch(() => toast.error(t("files.opFail")))}
+                  onEditorCancel={() => setEditor(null)}
+                  renameLabel={t("files.rename")}
+                  ok={t("files.ok")}
+                  cancel={t("files.cancel")}
+                  newName={t("files.newName")}
+                />
               );
             })}
           </div>
         </ScrollArea>
-        {directory && directory.parent === null ? (
-          <div className="border-t px-3 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-            <Button
-              variant="secondary"
-              className="h-10 w-full justify-start rounded-xl"
-              onClick={() => void leaveWorkspace()}
-            >
-              <LogOutIcon />
-              {t("files.changeDir")}
-            </Button>
-          </div>
-        ) : null}
+        <div className="border-t px-3 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+          <Button
+            variant="secondary"
+            className="h-10 w-full justify-start rounded-xl"
+            onClick={() => void leaveWorkspace()}
+          >
+            <LogOutIcon />
+            {t("files.changeDir")}
+          </Button>
+        </div>
       </SheetContent>
     </Sheet>
   );

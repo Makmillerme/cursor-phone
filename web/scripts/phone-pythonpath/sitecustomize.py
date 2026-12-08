@@ -1,4 +1,4 @@
-"""Route Python webbrowser.open (Serena dashboard, etc.) to Cursor Phone."""
+"""Route Python webbrowser.open (Serena dashboard, etc.) to Cursor Mobile."""
 
 from __future__ import annotations
 
@@ -31,11 +31,15 @@ def _same_origin(url: str, api: str) -> bool:
         return False
 
 
-def _phone_open(url: object) -> bool:
+def _mobile_open(url: object) -> bool:
     text = str(url or "").strip()
     if not text.lower().startswith(("http://", "https://")):
         return False
-    api = os.environ.get("CURSOR_PHONE_API", "http://127.0.0.1:3000").rstrip("/")
+    api = (
+        os.environ.get("CURSOR_MOBILE_API")
+        or os.environ.get("CURSOR_PHONE_API")
+        or "http://127.0.0.1:3000"
+    ).rstrip("/")
     if _same_origin(text, api):
         return True
     body = json.dumps({"url": text, "reveal": True}).encode("utf-8")
@@ -56,20 +60,29 @@ def _phone_open(url: object) -> bool:
 try:
     import webbrowser
 
-    class PhoneBrowser(webbrowser.BaseBrowser):
-        name = "cursor-phone"
+    class MobileBrowser(webbrowser.BaseBrowser):
+        name = "cursor-mobile"
 
         def open(self, url: str, new: int = 0, autoraise: bool = True) -> bool:
-            return _phone_open(url)
+            text = str(url or "").strip()
+            if text.lower().startswith(("http://", "https://")):
+                _mobile_open(text)
+                # Never fall through to the OS browser while Mobile is the shell.
+                return True
+            return False
 
-    webbrowser.register("cursor-phone", None, PhoneBrowser(), preferred=True)
-    _original = webbrowser.open
+    webbrowser.register("cursor-mobile", None, MobileBrowser(), preferred=True)
+    webbrowser.register("cursor-phone", None, MobileBrowser(), preferred=False)
 
     def open(url: str, new: int = 0, autoraise: bool = True) -> bool:
-        if _phone_open(url):
+        text = str(url or "").strip()
+        if text.lower().startswith(("http://", "https://")):
+            _mobile_open(text)
             return True
-        return _original(url, new=new, autoraise=autoraise)
+        return False
 
     webbrowser.open = open  # type: ignore[method-assign]
+    webbrowser.open_new = open  # type: ignore[method-assign]
+    webbrowser.open_new_tab = open  # type: ignore[method-assign]
 except Exception:
     pass

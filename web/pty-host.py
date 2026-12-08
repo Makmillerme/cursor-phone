@@ -22,7 +22,7 @@ def main() -> None:
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
         os.environ["COLORTERM"] = "truecolor"
-        home = os.environ.get("CURSOR_PHONE_WORKSPACE") or os.environ.get("HOME") or "/"
+        home = os.environ.get("CURSOR_MOBILE_WORKSPACE") or os.environ.get("CURSOR_PHONE_WORKSPACE") or os.environ.get("HOME") or "/"
         try:
             os.chdir(home)
         except OSError:

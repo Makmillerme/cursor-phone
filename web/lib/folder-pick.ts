@@ -16,7 +16,7 @@ export async function pickFolderNative(start?: string) {
     const script = [
       "Add-Type -AssemblyName System.Windows.Forms | Out-Null",
       "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog",
-      "$dialog.Description = 'Обери робочу директорію для Cursor Phone'",
+      "$dialog.Description = 'Обери робочу директорію для Cursor Mobile'",
       `$dialog.SelectedPath = '${escapePs(initial)}'`,
       "$dialog.ShowNewFolderButton = $true",
       "if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {",

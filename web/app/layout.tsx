@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from "next";
-import { JetBrains_Mono } from "next/font/google";
+import { JetBrains_Mono, Source_Sans_3 } from "next/font/google";
 
 import { I18nProvider } from "@/components/i18n-provider";
 import { ThemeProvider } from "@/components/theme-provider";
@@ -7,18 +7,23 @@ import { Toaster } from "@/components/ui/sonner";
 
 import "./globals.css";
 
+const sans = Source_Sans_3({
+  variable: "--font-source",
+  subsets: ["latin", "cyrillic"],
+});
+
 const jetbrains = JetBrains_Mono({
   variable: "--font-jetbrains",
   subsets: ["latin", "cyrillic"],
 });
 
 export const metadata: Metadata = {
-  title: "Cursor",
-  description: "Local chat and terminal on your phone",
-  applicationName: "Cursor",
+  title: "Cursor Mobile",
+  description: "Cursor CLI agent surface on your phone",
+  applicationName: "Cursor Mobile",
   appleWebApp: {
     capable: true,
-    title: "Cursor",
+    title: "Cursor Mobile",
     statusBarStyle: "black-translucent",
   },
   icons: {
@@ -39,7 +44,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html
       lang="uk"
-      className={`${jetbrains.variable} dark h-full antialiased`}
+      className={`${sans.variable} ${jetbrains.variable} dark h-full antialiased`}
       suppressHydrationWarning
     >
       <body className="fixed inset-0 overflow-hidden bg-background font-sans text-foreground">

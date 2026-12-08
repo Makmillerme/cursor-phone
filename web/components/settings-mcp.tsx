@@ -308,20 +308,45 @@ export function SettingsMcp({ active }: { active: boolean }) {
               }}
             />
             {server.builtin ? null : (
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                className="size-8 shrink-0"
-                aria-label={t("settings.mcpDelete")}
-                onClick={() => {
-                  void mutate({ action: "remove", scope: server.scope, id: server.id }).then((ok) => {
-                    if (ok) toast.success(t("settings.mcpRemoved"));
-                  });
-                }}
-              >
-                <Trash2Icon className="size-4" />
-              </Button>
+              <>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-8 shrink-0 px-2 text-xs"
+                  onClick={() => {
+                    void fetch("/api/agent-tools", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ action: "mcp-login", name: server.id }),
+                    })
+                      .then(async (response) => {
+                        const body = (await response.json()) as { ok?: boolean; error?: string };
+                        if (!response.ok || !body.ok) throw new Error(body.error || t("settings.mcpFail"));
+                        toast.success(t("settings.mcpLogin"));
+                      })
+                      .catch((error) =>
+                        toast.error(error instanceof Error ? error.message : t("settings.mcpFail")),
+                      );
+                  }}
+                >
+                  {t("settings.mcpLogin")}
+                </Button>
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  className="size-8 shrink-0"
+                  aria-label={t("settings.mcpDelete")}
+                  onClick={() => {
+                    void mutate({ action: "remove", scope: server.scope, id: server.id }).then((ok) => {
+                      if (ok) toast.success(t("settings.mcpRemoved"));
+                    });
+                  }}
+                >
+                  <Trash2Icon className="size-4" />
+                </Button>
+              </>
             )}
           </div>
           <p className="truncate text-[0.65rem] text-muted-foreground">

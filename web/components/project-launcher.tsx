@@ -149,7 +149,7 @@ export function ProjectLauncher({
   if (mode === "clone") {
     return (
       <div className="mx-auto flex w-full max-w-lg min-h-0 flex-1 flex-col overflow-y-auto bg-background px-4 py-4 pt-[max(1rem,env(safe-area-inset-top))]">
-        <h1 className="font-mono text-base font-semibold">{t("launcher.clone")}</h1>
+        <h1 className="text-base font-semibold">{t("launcher.clone")}</h1>
         <div className="mt-4 flex flex-col gap-2">
           <Input value={cloneUrl} onChange={(e) => setCloneUrl(e.target.value)} placeholder="https://github.com/org/repo.git" className="font-mono" />
           <Input value={cloneParent} onChange={(e) => setCloneParent(e.target.value)} placeholder={t("launcher.cloneParent")} className="font-mono" />
@@ -167,8 +167,8 @@ export function ProjectLauncher({
   if (mode === "ssh") {
     return (
       <div className="mx-auto flex w-full max-w-lg min-h-0 flex-1 flex-col overflow-y-auto bg-background px-4 py-4 pt-[max(1rem,env(safe-area-inset-top))]">
-        <h1 className="font-mono text-base font-semibold">{t("launcher.ssh")}</h1>
-        <p className="mt-1 font-mono text-xs text-muted-foreground">
+        <h1 className="text-base font-semibold">{t("launcher.ssh")}</h1>
+        <p className="mt-1 text-xs text-muted-foreground">
           {t("launcher.sshHint")}
         </p>
         <div className="mt-4 flex flex-col gap-2">
@@ -195,7 +195,7 @@ export function ProjectLauncher({
           <h1 className="text-lg font-semibold tracking-tight">
             <CursorWordmark markClassName="size-6 shrink-0" />
           </h1>
-          <div className="mt-1 flex items-center gap-2 font-mono text-xs text-muted-foreground">
+          <div className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
             <span>{email ? "Pro+" : t("launcher.account")}</span>
             <span>·</span>
             <Button type="button" variant="link" className="h-auto p-0 text-sky-400" onClick={onOpenSettings}>

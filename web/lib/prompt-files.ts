@@ -25,7 +25,7 @@ function safeName(name: string) {
 
 export function savePromptFiles(files: PromptFile[]): SavedPromptFile[] {
   if (files.length === 0) return [];
-  const dir = path.join(requireWorkspace(), ".cursor-phone-uploads");
+  const dir = path.join(requireWorkspace(), ".cursor-mobile-uploads");
   mkdirSync(dir, { recursive: true });
   const stamp = Date.now();
   return files.map((file, index) => {

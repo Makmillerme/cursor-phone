@@ -1,7 +1,7 @@
 let buffer = "";
 let framed = false;
 
-const API = (process.env.CURSOR_PHONE_API || "http://127.0.0.1:3000").replace(/\/+$/, "");
+const API = (process.env.CURSOR_MOBILE_API || process.env.CURSOR_PHONE_API || "http://127.0.0.1:3000").replace(/\/+$/, "");
 
 function send(message) {
   const body = JSON.stringify(message);
@@ -20,7 +20,7 @@ const tools = [
   {
     name: "open_page",
     description:
-      "Open a page in the user's Cursor Phone browser tab. Use when they ask to open, show, visit, or search a site, when a local server should be viewed, and for MCP web UIs (Serena dashboard, MCP Inspector, similar localhost dashboards). Never send the user to the system browser. Pass an absolute http(s) URL or a host such as localhost:24282.",
+      "Open a page in the user's Cursor Mobile browser tab. Use when they ask to open, show, visit, or search a site, when a local server should be viewed, and for MCP web UIs (Serena dashboard, MCP Inspector, similar localhost dashboards). Never send the user to the system browser. Pass an absolute http(s) URL or a host such as localhost:24282.",
     inputSchema: {
       type: "object",
       properties: {
@@ -36,13 +36,13 @@ const tools = [
   {
     name: "list_terminals",
     description:
-      "List the Cursor Phone in-app Terminal tabs (user shells, the Cursor CLI agent shell, and agent command tabs). This is the user's terminal. Do not look at Cursor Desktop ~/.cursor/projects/*/terminals.",
+      "List the Cursor Mobile in-app Terminal tabs (user shells, the Cursor CLI agent shell, and agent command tabs). This is the user's terminal. Do not look at Cursor Desktop ~/.cursor/projects/*/terminals.",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "read_terminal",
     description:
-      "Read recent output from a Cursor Phone Terminal tab. Omit id to read every open tab. Use this when the user asks what is on screen in the terminal.",
+      "Read recent output from a Cursor Mobile Terminal tab. Omit id to read every open tab. Use this when the user asks what is on screen in the terminal.",
     inputSchema: {
       type: "object",
       properties: {
@@ -56,7 +56,7 @@ const tools = [
   {
     name: "send_terminal",
     description:
-      "Type into a Cursor Phone Terminal tab (the user's in-app terminal). Use this to run commands the user should see, such as hello world. Omit id to use the first running user shell (opens one if needed). The agent shell tab is read-only — do not send there.",
+      "Type into a Cursor Mobile Terminal tab (the user's in-app terminal). Use this to run commands the user should see, such as hello world. Omit id to use the first running user shell (opens one if needed). The agent shell tab is read-only — do not send there.",
     inputSchema: {
       type: "object",
       properties: {
@@ -96,7 +96,7 @@ async function openPage(url, reveal) {
 
 function formatTerminals(terminals, withOutput) {
   if (!Array.isArray(terminals) || terminals.length === 0) {
-    return "No Cursor Phone Terminal tabs are open. ACP terminal/create will open an agent tab the user can see.";
+    return "No Cursor Mobile Terminal tabs are open. ACP terminal/create will open an agent tab the user can see.";
   }
   return terminals
     .map((item) => {
@@ -122,7 +122,7 @@ async function handle(line) {
     result(message.id, {
       protocolVersion: "2024-11-05",
       capabilities: { tools: { listChanged: false } },
-      serverInfo: { name: "cursor-phone", version: "1.2.0" },
+      serverInfo: { name: "cursor-mobile", version: "1.2.0" },
     });
     return;
   }
@@ -181,7 +181,7 @@ async function handle(line) {
           content: [
             {
               type: "text",
-              text: `Typed into Cursor Phone terminal id=${body.id || args.id || "user"}.`,
+              text: `Typed into Cursor Mobile terminal id=${body.id || args.id || "user"}.`,
             },
           ],
         });

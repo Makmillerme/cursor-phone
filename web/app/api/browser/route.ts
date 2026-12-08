@@ -1,4 +1,5 @@
 import { publishBrowser, subscribeBrowser, type BrowserCommand } from "@/lib/browser-hub";
+import { startDashboardWatch } from "@/lib/dashboard-watch";
 import { resolveAddress } from "@/lib/local-url";
 
 export async function POST(request: Request) {
@@ -21,6 +22,7 @@ export async function POST(request: Request) {
 }
 
 export function GET(request: Request) {
+  startDashboardWatch();
   const encoder = new TextEncoder();
   let stop = () => {};
   const stream = new ReadableStream({

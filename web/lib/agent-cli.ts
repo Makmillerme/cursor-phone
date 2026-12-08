@@ -24,10 +24,10 @@ export function runAgent(args: string[], options?: { cwd?: string; timeoutMs?: n
       child.kill();
       reject(new Error("Час команди agent вичерпано"));
     }, options?.timeoutMs ?? 60_000);
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdout?.on("data", (chunk: Buffer) => {
       stdout += chunk.toString("utf8");
     });
-    child.stderr.on("data", (chunk: Buffer) => {
+    child.stderr?.on("data", (chunk: Buffer) => {
       stderr += chunk.toString("utf8");
     });
     child.on("error", (error) => {
@@ -113,8 +113,8 @@ export function streamProcess(
       child.kill();
       reject(new Error("Час встановлення вичерпано"));
     }, options?.timeoutMs ?? 600_000);
-    child.stdout.on("data", (chunk: Buffer) => onChunk(chunk.toString("utf8")));
-    child.stderr.on("data", (chunk: Buffer) => onChunk(chunk.toString("utf8")));
+    child.stdout?.on("data", (chunk: Buffer) => onChunk(chunk.toString("utf8")));
+    child.stderr?.on("data", (chunk: Buffer) => onChunk(chunk.toString("utf8")));
     child.on("error", (error) => {
       clearTimeout(timer);
       reject(error);
@@ -140,8 +140,8 @@ export function startAgentLogin(onChunk: (text: string) => void) {
       child.kill();
       reject(new Error("Час входу вичерпано"));
     }, 600_000);
-    child.stdout.on("data", (chunk: Buffer) => onChunk(chunk.toString("utf8")));
-    child.stderr.on("data", (chunk: Buffer) => onChunk(chunk.toString("utf8")));
+    child.stdout?.on("data", (chunk: Buffer) => onChunk(chunk.toString("utf8")));
+    child.stderr?.on("data", (chunk: Buffer) => onChunk(chunk.toString("utf8")));
     child.on("error", (error) => {
       clearTimeout(timer);
       reject(error);

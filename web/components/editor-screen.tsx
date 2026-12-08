@@ -16,6 +16,7 @@ import { toast } from "sonner";
 import { useI18n } from "@/components/i18n-provider";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { isImagePath } from "@/lib/file-kinds";
 
 function languageFor(path: string) {
   const name = path.split("/").pop()?.toLowerCase() ?? "";
@@ -51,6 +52,18 @@ export function EditorScreen({
   const [binary, setBinary] = useState(false);
   const [truncated, setTruncated] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  useEffect(() => {
+    const onRestore = (event: Event) => {
+      const paths = (event as CustomEvent<{ paths?: string[] }>).detail?.paths ?? [];
+      if (!path || paths.length === 0) return;
+      if (!paths.includes(path)) return;
+      setReloadNonce((value) => value + 1);
+    };
+    window.addEventListener("cursor-mobile-files-restored", onRestore as EventListener);
+    return () => window.removeEventListener("cursor-mobile-files-restored", onRestore as EventListener);
+  }, [path]);
 
   useEffect(() => {
     if (!path) {
@@ -59,6 +72,15 @@ export function EditorScreen({
       setBinary(false);
       setTruncated(false);
       setError(null);
+      setLoading(false);
+      return;
+    }
+    if (isImagePath(path)) {
+      setValue("");
+      setSaved("");
+      setBinary(true);
+      setTruncated(false);
+      setError(t("editor.imageHint"));
       setLoading(false);
       return;
     }
@@ -92,7 +114,7 @@ export function EditorScreen({
     return () => {
       cancelled = true;
     };
-  }, [path, t]);
+  }, [path, t, reloadNonce]);
 
   const extensions = useMemo(() => {
     const lang = path ? languageFor(path) : null;
