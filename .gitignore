@@ -10,3 +10,9 @@ next-env.d.ts
 .DS_Store
 npm-debug.log*
 .vercel
+__pycache__/
+*.pyc
+_catalog_dump.json
+_group_models.py
+_inspect_models.py
+web/scripts/patch-*.py
