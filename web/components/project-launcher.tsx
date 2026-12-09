@@ -1,7 +1,7 @@
 "use client";
 
 import { FolderGit2Icon, FolderOpenIcon, TerminalSquareIcon } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 
 import { CursorWordmark } from "@/components/cursor-mark";
@@ -41,15 +41,15 @@ function LauncherAction({
 export function ProjectLauncher({
   onReady,
   onOpenSettings,
+  onBrowseLocal,
 }: {
   onReady: (label: string) => void;
   onOpenSettings: () => void;
+  onBrowseLocal: () => void;
 }) {
   const { t } = useI18n();
   const [mode, setMode] = useState<Mode>("home");
   const [busy, setBusy] = useState(false);
-  const [picking, setPicking] = useState(false);
-  const pickingRef = useRef(false);
   const [email, setEmail] = useState<string | null>(null);
   const [cloneUrl, setCloneUrl] = useState("");
   const [cloneParent, setCloneParent] = useState("");
@@ -69,39 +69,10 @@ export function ProjectLauncher({
     void fetch("/api/workspace", { cache: "no-store" })
       .then((response) => response.json())
       .then((body: { suggestion?: string }) => {
-        if (body.suggestion) setCloneParent(body.suggestion);
+        setCloneParent(body.suggestion || "/root/Project");
       })
-      .catch(() => undefined);
+      .catch(() => setCloneParent("/root/Project"));
   }, []);
-
-  async function openProject() {
-    if (pickingRef.current) return;
-    pickingRef.current = true;
-    setPicking(true);
-    try {
-      const pick = await fetch("/api/workspace/pick", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: "{}",
-      });
-      const picked = (await pick.json()) as { path?: string | null; cancelled?: boolean; error?: string };
-      if (!pick.ok) throw new Error(picked.error || t("launcher.dialogFail"));
-      if (picked.cancelled || !picked.path) return;
-      const response = await fetch("/api/workspace", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ path: picked.path }),
-      });
-      const body = (await response.json()) as { label?: string; workspace?: string; error?: string };
-      if (!response.ok || !body.workspace) throw new Error(body.error || t("launcher.openFail"));
-      onReady(body.label || body.workspace);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : t("launcher.openError"));
-    } finally {
-      pickingRef.current = false;
-      setPicking(false);
-    }
-  }
 
   async function cloneRepo() {
     setBusy(true);
@@ -209,8 +180,7 @@ export function ProjectLauncher({
         <LauncherAction
           icon={<FolderOpenIcon className="size-5 shrink-0" />}
           label={t("launcher.open")}
-          disabled={picking}
-          onClick={() => void openProject()}
+          onClick={onBrowseLocal}
         />
         <LauncherAction
           icon={<FolderGit2Icon className="size-5 shrink-0" />}

@@ -1,12 +1,12 @@
 "use client";
 
-import { ArrowUpIcon, FileIcon, PencilIcon, RotateCcwIcon, XIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDownIcon, ArrowUpIcon, FileIcon, PencilIcon, RotateCcwIcon, XIcon } from "lucide-react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { AskPrompt, PermissionChip, PlanPrompt, TodosPanel } from "@/components/acp-prompts";
 import { AssistantMessage } from "@/components/assistant-message";
-import { useChatModel, type ChatMode } from "@/components/chat-model";
+import { useChatModel, type AcpPlanPrompt, type ChatMessage, type ChatMode } from "@/components/chat-model";
 import { useI18n } from "@/components/i18n-provider";
 import { Composer } from "@/components/composer";
 import type { PreparedPhoto } from "@/components/photos";
@@ -21,15 +21,226 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { ImagePreviewDialog } from "@/components/image-preview-dialog";
 import { ChatInlineText } from "@/lib/chat-rich-text";
+
+const NEAR_BOTTOM_PX = 64;
 
 function modeLabel(mode: ChatMode, t: (key: "mode.agent" | "mode.plan" | "mode.ask" | "mode.debug" | "mode.multitask") => string) {
   if (mode.id === "plan") return t("mode.plan");
   if (mode.id === "ask") return t("mode.ask");
   if (mode.id === "debug") return t("mode.debug");
   if (mode.id === "multitask") return t("mode.multitask");
-  return t("mode.agent");
+  if (mode.id === "agent") return t("mode.agent");
+  const named = mode.name?.trim();
+  if (named) return named;
+  return mode.id;
 }
+
+function composerModes(
+  modes: ChatMode[],
+  t: (key: "mode.agent" | "mode.plan" | "mode.ask" | "mode.debug" | "mode.multitask") => string,
+) {
+  const seen = new Set<string>();
+  const rows: { id: string; label: string }[] = [];
+  for (const mode of modes) {
+    const label = modeLabel(mode, t);
+    const key = label.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    rows.push({ id: mode.id, label });
+  }
+  return rows;
+}
+
+type UserChatMessage = Extract<ChatMessage, { role: "user" }>;
+
+const ChatMessageList = memo(function ChatMessageList({
+  messages,
+  emptyLabel,
+  editingId,
+  commands,
+  beginEdit,
+  restoreByUserId,
+  onRestore,
+  onPreviewImage,
+  editLabel,
+  restoreLabel,
+  planPrompt,
+  onPlanDone,
+  onPlanBuild,
+}: {
+  messages: ChatMessage[];
+  emptyLabel: string;
+  editingId: string | null;
+  commands: ReturnType<typeof useChatModel>["commands"];
+  beginEdit: (message: UserChatMessage) => void;
+  restoreByUserId: Map<string, string>;
+  onRestore: (turnId: string) => void;
+  onPreviewImage: (next: { src: string; title?: string }) => void;
+  editLabel: string;
+  restoreLabel: string;
+  planPrompt: AcpPlanPrompt | null;
+  onPlanDone: () => void;
+  onPlanBuild: () => void;
+}) {
+  const slashCommands = useMemo(
+    () => commands.map((item) => item.name).filter(Boolean),
+    [commands],
+  );
+  const planAnchorMissing =
+    Boolean(planPrompt) &&
+    Boolean(planPrompt?.afterMessageId) &&
+    !messages.some((message) => message.id === planPrompt?.afterMessageId);
+  const planCard = planPrompt ? (
+    <PlanPrompt
+      open
+      requestId={planPrompt.requestId}
+      name={planPrompt.name}
+      overview={planPrompt.overview}
+      plan={planPrompt.plan}
+      todos={planPrompt.todos}
+      relativePath={planPrompt.relative}
+      built={Boolean(planPrompt.built)}
+      onDone={onPlanDone}
+      onBuild={onPlanBuild}
+    />
+  ) : null;
+  return (
+    <>
+      {messages.length === 0 ? (
+        <p className="px-2 py-16 text-center text-sm text-muted-foreground">{emptyLabel}</p>
+      ) : null}
+      {messages.length === 0 && planCard ? planCard : null}
+      {messages.map((message, index) => {
+        const showPlanAfter =
+          Boolean(planCard) &&
+          (planPrompt?.afterMessageId
+            ? planPrompt.afterMessageId === message.id ||
+              (planAnchorMissing && index === messages.length - 1)
+            : index === messages.length - 1);
+        const bubble =
+        message.role === "user" ? (
+          editingId === message.id ? (
+            <div data-chat-msg className="flex justify-end">
+              <div className="flex max-w-[88%] min-w-0 flex-col items-end gap-2 opacity-55">
+                {message.images.length > 0 ? (
+                  <div
+                    data-h-scroll
+                    className="ml-auto flex w-max max-w-full min-w-0 flex-nowrap gap-2 overflow-x-auto overscroll-x-contain touch-pan-x [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                    style={{ touchAction: "pan-x" }}
+                  >
+                    {message.images.map((src, imageIndex) => (
+                      <div
+                        key={`${message.id}-edit-${imageIndex}`}
+                        className="h-28 w-[5.25rem] shrink-0 overflow-hidden rounded-xl border border-border/70"
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={src} alt="" className="size-full object-cover object-top" draggable={false} />
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                {message.text ? (
+                  <p className="max-w-full rounded-2xl border border-primary/35 bg-secondary px-3.5 py-2.5 text-[15px] leading-6 wrap-anywhere whitespace-pre-wrap text-secondary-foreground">
+                    <ChatInlineText text={message.text} slashCommands={slashCommands} />
+                  </p>
+                ) : (
+                  <p className="rounded-2xl border border-primary/35 bg-secondary px-3.5 py-2.5 text-[13px] text-muted-foreground">
+                    {editLabel}
+                  </p>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div data-chat-msg className="flex justify-end">
+              <div className="flex max-w-[88%] min-w-0 flex-col items-end gap-2">
+                {message.images.length > 0 ? (
+                  <div
+                    data-h-scroll
+                    className="ml-auto flex w-max max-w-full min-w-0 flex-nowrap gap-2 overflow-x-auto overscroll-x-contain touch-pan-x [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                    style={{ touchAction: "pan-x" }}
+                    onTouchStart={(event) => event.stopPropagation()}
+                    onTouchMove={(event) => event.stopPropagation()}
+                  >
+                    {message.images.map((src, imageIndex) => (
+                      <button
+                        key={`${message.id}-${imageIndex}`}
+                        type="button"
+                        className="h-28 w-[5.25rem] shrink-0 overflow-hidden rounded-xl border border-border/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={() =>
+                          onPreviewImage({
+                            src,
+                            title: message.files[imageIndex] || `image-${imageIndex + 1}`,
+                          })
+                        }
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={src} alt="" className="size-full object-cover object-top" draggable={false} />
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                {message.files.length > 0 ? (
+                  <div
+                    data-h-scroll
+                    className="ml-auto flex w-max max-w-full min-w-0 flex-nowrap gap-1 overflow-x-auto overscroll-x-contain touch-pan-x [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                  >
+                    {message.files.map((name) => (
+                      <Badge key={name} variant="secondary" className="max-w-40 shrink-0 gap-1">
+                        <FileIcon />
+                        <span className="truncate">{name}</span>
+                      </Badge>
+                    ))}
+                  </div>
+                ) : null}
+                <div className="flex max-w-full flex-col items-end gap-1">
+                  <div className="flex max-w-full items-end gap-1">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      className="shrink-0 text-muted-foreground"
+                      onClick={() => beginEdit(message)}
+                    >
+                      <PencilIcon className="size-3.5" />
+                      <span className="sr-only">{editLabel}</span>
+                    </Button>
+                    {message.text ? (
+                      <p className="max-w-full rounded-2xl bg-secondary px-3.5 py-2.5 text-[15px] leading-6 wrap-anywhere whitespace-pre-wrap text-secondary-foreground">
+                        <ChatInlineText text={message.text} slashCommands={slashCommands} />
+                      </p>
+                    ) : null}
+                  </div>
+                  {restoreByUserId.has(message.id) ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      className="gap-1 text-xs"
+                      onClick={() => onRestore(restoreByUserId.get(message.id) || "")}
+                    >
+                      <RotateCcwIcon className="size-3" />
+                      {restoreLabel}
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+          )
+        ) : (
+          <AssistantMessage message={message} />
+        );
+        return (
+          <Fragment key={message.id}>
+            {bubble}
+            {showPlanAfter ? planCard : null}
+          </Fragment>
+        );
+      })}
+    </>
+  );
+});
 
 export function ChatScreen({ visible = true }: { visible?: boolean }) {
   const {
@@ -57,6 +268,7 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
     addPhotos,
     removePhoto,
     send,
+    buildPlan,
     editAndResend,
     hydrateActive,
     askPrompt,
@@ -70,7 +282,11 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
   } = useChatModel();
   const { t } = useI18n();
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
+  const programmaticScrollRef = useRef(false);
+  const touchingRef = useRef(false);
+  const [stickToBottom, setStickToBottom] = useState(true);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [editPhotos, setEditPhotos] = useState<PreparedPhoto[]>([]);
@@ -83,6 +299,7 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
   const [checkpointTurns, setCheckpointTurns] = useState<Set<string>>(new Set());
   const [restoreTurnId, setRestoreTurnId] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const [previewImage, setPreviewImage] = useState<{ src: string; title?: string } | null>(null);
 
   const restoreByUserId = useMemo(() => {
     const map = new Map<string, string>();
@@ -95,11 +312,39 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
     return map;
   }, [messages, checkpointTurns]);
 
+  function measureNearBottom() {
+    const scroller = scrollerRef.current;
+    if (!scroller) return true;
+    const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    return distance < NEAR_BOTTOM_PX;
+  }
+
   function onScroll() {
+    if (programmaticScrollRef.current) return;
+    const next = measureNearBottom();
+    stickRef.current = next;
+    setStickToBottom(next);
+  }
+
+  function scrollToBottom() {
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    stickRef.current = distance < 80;
+    programmaticScrollRef.current = true;
+    scroller.scrollTop = scroller.scrollHeight;
+    requestAnimationFrame(() => {
+      programmaticScrollRef.current = false;
+    });
+  }
+
+  function jumpToBottom() {
+    stickRef.current = true;
+    setStickToBottom(true);
+    scrollToBottom();
+  }
+
+  function stickIfNeeded() {
+    if (!stickRef.current || touchingRef.current) return;
+    scrollToBottom();
   }
 
   function beginEdit(message: Extract<(typeof messages)[number], { role: "user" }>) {
@@ -119,6 +364,11 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
     setEditConfigs(configs);
     setEditModels(models);
     setEditCommand(null);
+    // Docked footer edit composer — focus after paint; pinShell keeps it above the keyboard.
+    window.requestAnimationFrame(() => {
+      const field = editComposerRef.current?.querySelector("textarea, [contenteditable='true']");
+      if (field instanceof HTMLElement) field.focus();
+    });
   }
 
   function onEditConfig(id: string, value: string) {
@@ -136,9 +386,8 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
   }
 
   function handleStop() {
+    // Freeze the in-flight assistant reply in place — do not open edit composer.
     stop();
-    const lastUser = [...messages].reverse().find((message) => message.role === "user");
-    if (lastUser && lastUser.role === "user") beginEdit(lastUser);
   }
 
   async function attachEditPhotos(files: FileList) {
@@ -245,45 +494,32 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
 
   useEffect(() => {
     stickRef.current = true;
-    const scroller = scrollerRef.current;
-    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    setStickToBottom(true);
+    scrollToBottom();
   }, [activeId]);
 
   useEffect(() => {
-    if (!stickRef.current) return;
-    const scroller = scrollerRef.current;
-    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    stickIfNeeded();
   }, [messages, editingId]);
 
   useEffect(() => {
-    const stick = () => {
-      if (!stickRef.current) return;
-      const scroller = scrollerRef.current;
-      if (scroller) scroller.scrollTop = scroller.scrollHeight;
-    };
-    const scroller = scrollerRef.current;
-    const observer = scroller ? new ResizeObserver(stick) : null;
-    observer?.observe(scroller!);
-    window.visualViewport?.addEventListener("resize", stick);
-    return () => {
-      observer?.disconnect();
-      window.visualViewport?.removeEventListener("resize", stick);
-    };
+    const content = contentRef.current;
+    if (!content) return;
+    const observer = new ResizeObserver(() => stickIfNeeded());
+    observer.observe(content);
+    return () => observer.disconnect();
   }, []);
 
   useEffect(() => {
     if (!visible) return;
-    stickRef.current = true;
-    const frame = requestAnimationFrame(() => {
-      const scroller = scrollerRef.current;
-      if (scroller) scroller.scrollTop = scroller.scrollHeight;
-    });
+    // Returning to Chat keeps place unless stick is already on.
+    const frame = requestAnimationFrame(() => stickIfNeeded());
     void hydrateActive();
     return () => cancelAnimationFrame(frame);
   }, [visible, hydrateActive, activeId]);
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden">
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden">
       <TodosPanel todos={todos} />
       {tasks.length > 0 ? (
         <div className="border-b border-border px-3 py-2">
@@ -311,118 +547,41 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
         questions={askPrompt?.questions ?? []}
         onDone={clearAsk}
       />
-      <PlanPrompt
-        open={Boolean(planPrompt)}
-        requestId={planPrompt?.requestId ?? 0}
-        name={planPrompt?.name}
-        overview={planPrompt?.overview}
-        plan={planPrompt?.plan ?? ""}
-        todos={planPrompt?.todos ?? []}
-        onDone={clearPlan}
-      />
       <div
         ref={scrollerRef}
         onScroll={onScroll}
+        onTouchStart={() => {
+          touchingRef.current = true;
+        }}
+        onTouchEnd={() => {
+          touchingRef.current = false;
+          onScroll();
+        }}
+        onTouchCancel={() => {
+          touchingRef.current = false;
+          onScroll();
+        }}
+        data-chat-scroll
         className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain"
       >
-        <div className="flex min-w-0 flex-col gap-5 px-4 py-5">
-          {messages.length === 0 ? (
-            <p className="px-2 py-16 text-center text-sm text-muted-foreground">{t("chat.new")}</p>
-          ) : null}
-          {messages.map((message) =>
-            message.role === "user" ? (
-              editingId === message.id ? (
-                <div key={message.id} className="flex justify-end">
-                  <div ref={editComposerRef} data-edit-composer className="w-full max-w-[95%]">
-                    <Composer
-                      compact
-                      value={editDraft}
-                      onChange={setEditDraft}
-                      onSubmit={submitEdit}
-                      busy={false}
-                      canSend={editDraft.trim().length > 0 || editPhotos.length > 0 || editCommand !== null}
-                      photos={editPhotos}
-                      modes={modes.map((mode) => ({ id: mode.id, label: modeLabel(mode, t) }))}
-                      modeId={editModeId}
-                      configs={editConfigs}
-                      models={editModels}
-                      commands={commands}
-                      command={editCommand}
-                      values={editConfig}
-                      onMode={setEditModeId}
-                      onCommand={setEditCommand}
-                      onConfig={onEditConfig}
-                      onAttach={(files) => void attachEditPhotos(files)}
-                      onRemove={(id) => setEditPhotos((current) => current.filter((photo) => photo.id !== id))}
-                      placeholder={t("chat.placeholder")}
-                      label={t("chat.send")}
-                      icon={<ArrowUpIcon />}
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div key={message.id} className="flex justify-end">
-                  <div className="flex max-w-[88%] min-w-0 flex-col items-end gap-2">
-                    {message.images.length > 0 ? (
-                      <div className="flex flex-wrap justify-end gap-2">
-                        {message.images.map((src, index) => (
-                          <img
-                            key={`${message.id}-${index}`}
-                            src={src}
-                            alt=""
-                            className="h-24 w-24 rounded-xl object-cover"
-                          />
-                        ))}
-                      </div>
-                    ) : null}
-                    {message.files.length > 0 ? (
-                      <div className="flex flex-wrap justify-end gap-1">
-                        {message.files.map((name) => (
-                          <Badge key={name} variant="secondary" className="max-w-full gap-1">
-                            <FileIcon />
-                            <span className="truncate">{name}</span>
-                          </Badge>
-                        ))}
-                      </div>
-                    ) : null}
-                    <div className="flex max-w-full flex-col items-end gap-1">
-                      <div className="flex max-w-full items-end gap-1">
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          className="shrink-0 text-muted-foreground"
-                          onClick={() => beginEdit(message)}
-                        >
-                          <PencilIcon className="size-3.5" />
-                          <span className="sr-only">{t("chat.edit")}</span>
-                        </Button>
-                        {message.text ? (
-                          <p className="max-w-full rounded-2xl bg-secondary px-3.5 py-2.5 text-[15px] leading-6 wrap-anywhere whitespace-pre-wrap text-secondary-foreground">
-                            <ChatInlineText text={message.text} />
-                          </p>
-                        ) : null}
-                      </div>
-                      {restoreByUserId.has(message.id) ? (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="xs"
-                          className="gap-1 text-xs"
-                          onClick={() => setRestoreTurnId(restoreByUserId.get(message.id) || null)}
-                        >
-                          <RotateCcwIcon className="size-3" />
-                          {t("chat.restoreFiles")}
-                        </Button>
-                      ) : null}
-                    </div>
-                  </div>
-                </div>
-              )
-            ) : (
-              <AssistantMessage key={message.id} message={message} />
-            ),
-          )}
+        <div ref={contentRef} className="flex min-w-0 flex-col gap-5 px-4 py-5">
+          <ChatMessageList
+            messages={messages}
+            emptyLabel={t("chat.new")}
+            editingId={editingId}
+            commands={commands}
+            beginEdit={beginEdit}
+            restoreByUserId={restoreByUserId}
+            onRestore={(turnId) => setRestoreTurnId(turnId || null)}
+            onPreviewImage={setPreviewImage}
+            editLabel={t("chat.edit")}
+            restoreLabel={t("chat.restoreFiles")}
+            planPrompt={planPrompt}
+            onPlanDone={clearPlan}
+            onPlanBuild={() => {
+              buildPlan({ path: planPrompt?.relative });
+            }}
+          />
         </div>
       </div>
       {queue.length > 0 ? (
@@ -457,32 +616,70 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      {editingId ? null : (
-        <Composer
-          value={draft}
-          onChange={setDraft}
-          onSubmit={send}
-          onStop={handleStop}
-          busy={busy}
-          canSend={draft.trim().length > 0 || photos.length > 0 || command !== null}
-          photos={photos}
-          modes={modes.map((mode) => ({ id: mode.id, label: modeLabel(mode, t) }))}
-          modeId={modeId}
-          configs={configs}
-          models={models}
-          commands={commands}
-          command={command}
-          values={config}
-          onMode={setMode}
-          onCommand={setCommand}
-          onConfig={setConfig}
-          onAttach={addPhotos}
-          onRemove={removePhoto}
-          placeholder={t("chat.placeholder")}
-          label={t("chat.send")}
-          icon={<ArrowUpIcon />}
-        />
-      )}
+      <ImagePreviewDialog
+        src={previewImage?.src ?? null}
+        title={previewImage?.title ?? null}
+        open={Boolean(previewImage)}
+        onOpenChange={(next) => {
+          if (!next) setPreviewImage(null);
+        }}
+      />
+      <div className="relative z-20 flex shrink-0 flex-col">
+        {!stickToBottom ? (
+          <div className="pointer-events-none absolute inset-x-0 bottom-full z-30 mb-1 flex justify-center">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="pointer-events-auto gap-1 rounded-full border-border/50 bg-background/80 text-foreground shadow-md backdrop-blur-md hover:bg-background/90"
+              onClick={jumpToBottom}
+            >
+              <ArrowDownIcon className="size-3.5" />
+              {t("chat.jumpBottom")}
+            </Button>
+          </div>
+        ) : null}
+        <div
+          ref={editComposerRef}
+          {...(editingId ? { "data-edit-composer": true } : {})}
+          className="relative bg-transparent"
+        >
+          <Composer
+            key={editingId ? `edit-${editingId}` : "compose"}
+            value={editingId ? editDraft : draft}
+            onChange={editingId ? setEditDraft : setDraft}
+            onSubmit={editingId ? submitEdit : send}
+            onStop={editingId ? undefined : handleStop}
+            busy={editingId ? false : busy}
+            canSend={
+              editingId
+                ? editDraft.trim().length > 0 || editPhotos.length > 0 || editCommand !== null
+                : draft.trim().length > 0 || photos.length > 0 || command !== null
+            }
+            photos={editingId ? editPhotos : photos}
+            modes={composerModes(modes, t)}
+            modeId={editingId ? editModeId : modeId}
+            configs={editingId ? editConfigs : configs}
+            models={editingId ? editModels : models}
+            commands={commands}
+            command={editingId ? editCommand : command}
+            values={editingId ? editConfig : config}
+            onMode={editingId ? setEditModeId : setMode}
+            onCommand={editingId ? setEditCommand : setCommand}
+            onConfig={editingId ? onEditConfig : setConfig}
+            onAttach={editingId ? (files) => void attachEditPhotos(files) : addPhotos}
+            onRemove={
+              editingId
+                ? (id) => setEditPhotos((current) => current.filter((photo) => photo.id !== id))
+                : removePhoto
+            }
+            onPreviewPhoto={(photo) => setPreviewImage({ src: photo.src, title: photo.name })}
+            placeholder={t("chat.placeholder")}
+            label={t("chat.send")}
+            icon={<ArrowUpIcon />}
+          />
+        </div>
+      </div>
     </div>
   );
 }

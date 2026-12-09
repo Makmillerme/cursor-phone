@@ -107,13 +107,13 @@ export async function snapshotTurnPaths(threadId: string, turnId: string, rawPat
     if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) continue;
 
     try {
-      const info = await stat(absolute);
+      const info = await stat(/*turbopackIgnore: true*/ absolute);
       if (!info.isFile() || info.size > MAX_BYTES) {
         manifest.paths.push({ relative, missing: false, skipped: true });
         changed = true;
         continue;
       }
-      const bytes = await readFile(absolute);
+      const bytes = await readFile(/*turbopackIgnore: true*/ absolute);
       const target = blobPath(tid, turn, relative);
       await mkdir(path.dirname(target), { recursive: true });
       await writeFile(target, bytes);

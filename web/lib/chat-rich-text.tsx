@@ -3,13 +3,20 @@
 import type { ReactNode } from "react";
 
 import { openInBrowser } from "@/lib/browser-open";
+import { basenameOf } from "@/lib/composer-tokens";
 import { peekDir } from "@/lib/sheet-data";
 
 const INLINE_PATTERN =
-  /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\((?:https?:\/\/[^)\s]+|[^)\s]+)\)|https?:\/\/[^\s<]+|(?:localhost|127\.0\.0\.1)(?::\d{2,5})?(?:\/[^\s<]*)?|\/[A-Za-z0-9_.:-]+(?![\w./\\:-]))/g;
+  /(`[^`]+`|\*\*((?:[^*]|\*(?!\*))+?)\*\*|\[[^\]]+\]\((?:https?:\/\/[^)\s]+|[^)\s]+)\)|@[^\s]+|https?:\/\/[^\s<]+|(?:localhost|127\.0\.0\.1)(?::\d{2,5})?(?:\/[^\s<]*)?|(?<![\w./\\:-])\/[A-Za-z0-9_.:-]+(?![\w./\\:-]))/g;
 
 function isSlashCommand(value: string) {
   return /^\/[A-Za-z0-9_.:-]+$/.test(value.trim());
+}
+
+function slashCommandName(value: string) {
+  const trimmed = value.trim();
+  if (!isSlashCommand(trimmed)) return "";
+  return trimmed.slice(1).toLowerCase();
 }
 
 function isUrlLike(value: string) {
@@ -43,6 +50,55 @@ function urlLabel(url: string) {
   } catch {
     return shortenPath(url);
   }
+}
+
+function splitTableRow(line: string) {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map((cell) => cell.trim());
+}
+
+function isTableSeparator(line: string) {
+  return /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
+}
+
+function MarkdownTable({ paragraph, keyId }: { paragraph: string; keyId: string }) {
+  const lines = paragraph.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (lines.length < 2) return null;
+  const sepIndex = lines.findIndex(isTableSeparator);
+  if (sepIndex < 1) return null;
+  const header = splitTableRow(lines[sepIndex - 1] ?? "");
+  const rows = lines.slice(sepIndex + 1).map(splitTableRow).filter((row) => row.some(Boolean));
+  const cols = Math.max(header.length, ...rows.map((row) => row.length), 1);
+  const pad = (cells: string[]) => Array.from({ length: cols }, (_, i) => cells[i] ?? "");
+  return (
+    <div
+      key={keyId}
+      className="overflow-x-auto rounded-xl border border-border/60 bg-muted/20"
+    >
+      <table className="w-full min-w-[16rem] border-collapse text-left text-[13px] leading-5">
+        <thead>
+          <tr className="border-b border-border/70 bg-muted/40">
+            {pad(header).map((cell, i) => (
+              <th key={i} className="px-3 py-2 font-medium text-foreground">
+                {inlineNodes(cell, `${keyId}-h-${i}`)}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, r) => (
+            <tr key={r} className="border-b border-border/40 last:border-b-0">
+              {pad(row).map((cell, c) => (
+                <td key={c} className="px-3 py-2 align-top text-foreground/90">
+                  {inlineNodes(cell, `${keyId}-r-${r}-${c}`)}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
 }
 
 function shortenPath(value: string) {
@@ -101,7 +157,15 @@ function classify(value: string): TagTone {
 
 const BLUE = "text-sky-600 dark:text-sky-400";
 
-function PlainInline({ value, tone }: { value: string; tone: TagTone }) {
+function PlainInline({
+  value,
+  tone,
+  label,
+}: {
+  value: string;
+  tone: TagTone;
+  label?: string;
+}) {
   if (tone === "url") {
     return (
       <button
@@ -110,7 +174,7 @@ function PlainInline({ value, tone }: { value: string; tone: TagTone }) {
         onClick={() => openChatUrl(value)}
         className={`inline-flex max-w-full min-w-0 items-center justify-start text-left font-mono text-[0.95em] ${BLUE} underline-offset-2 hover:underline`}
       >
-        <span className="block min-w-0 truncate">{urlLabel(value)}</span>
+        <span className="block min-w-0 truncate">{label ?? urlLabel(value)}</span>
       </button>
     );
   }
@@ -122,13 +186,13 @@ function PlainInline({ value, tone }: { value: string; tone: TagTone }) {
         onClick={() => openChatPath(value)}
         className={`inline-flex max-w-full min-w-0 items-center justify-start text-left font-mono text-[0.95em] ${BLUE} underline-offset-2 hover:underline`}
       >
-        <span className="block min-w-0 truncate">{shortenPath(value)}</span>
+        <span className="block min-w-0 truncate">{label ?? shortenPath(value)}</span>
       </button>
     );
   }
   return (
     <span title={value} className={`inline-block max-w-full min-w-0 truncate align-bottom font-mono text-[0.95em] ${BLUE}`}>
-      {shortenPath(value)}
+      {label ?? (tone === "slash" ? value : shortenPath(value))}
     </span>
   );
 }
@@ -137,7 +201,7 @@ export function ChatLinkPill({ url }: { url: string }) {
   return <PlainInline value={url} tone="url" />;
 }
 
-function inlineNodes(text: string, keyPrefix: string): ReactNode[] {
+function inlineNodes(text: string, keyPrefix: string, slashNames?: Set<string> | null): ReactNode[] {
   const nodes: ReactNode[] = [];
   let last = 0;
   let match: RegExpExecArray | null;
@@ -151,7 +215,9 @@ function inlineNodes(text: string, keyPrefix: string): ReactNode[] {
     const key = `${keyPrefix}-${index++}`;
     if (token.startsWith("`") && token.endsWith("`")) {
       const inner = token.slice(1, -1);
-      nodes.push(<PlainInline key={key} value={inner} tone={classify(inner)} />);
+      const tone = classify(inner);
+      // Inside backticks: never promote slash — user/code text only.
+      nodes.push(<PlainInline key={key} value={inner} tone={tone === "slash" ? "code" : tone} />);
     } else if (token.startsWith("**") && token.endsWith("**")) {
       nodes.push(
         <strong key={key} className="font-semibold text-foreground">
@@ -171,10 +237,23 @@ function inlineNodes(text: string, keyPrefix: string): ReactNode[] {
       } else {
         nodes.push(token);
       }
+    } else if (token.startsWith("@") && token.length > 1) {
+      const path = token.slice(1);
+      nodes.push(
+        <PlainInline key={key} value={path} tone="path" label={basenameOf(path)} />,
+      );
     } else if (token.startsWith("http") || /^(localhost|127\.0\.0\.1)/i.test(token)) {
       nodes.push(<PlainInline key={key} value={token.replace(/[),.;]+$/g, "")} tone="url" />);
+    } else if (token.startsWith("/")) {
+      const name = slashCommandName(token);
+      // Catalog slash commands highlight anywhere in the bubble (not only leading).
+      if (name && slashNames?.has(name)) {
+        nodes.push(<PlainInline key={key} value={token} tone="slash" />);
+      } else {
+        nodes.push(token);
+      }
     } else {
-      nodes.push(<PlainInline key={key} value={token} tone="slash" />);
+      nodes.push(token);
     }
     last = match.index + token.length;
   }
@@ -182,8 +261,18 @@ function inlineNodes(text: string, keyPrefix: string): ReactNode[] {
   return nodes;
 }
 
-export function ChatInlineText({ text }: { text: string }) {
-  return <>{inlineNodes(text, "inline")}</>;
+export function ChatInlineText({
+  text,
+  slashCommands,
+}: {
+  text: string;
+  /** Known slash command names; only these highlight blue when standalone. */
+  slashCommands?: Iterable<string>;
+}) {
+  const names = slashCommands
+    ? new Set([...slashCommands].map((name) => name.trim().toLowerCase()).filter(Boolean))
+    : null;
+  return <>{inlineNodes(text, "inline", names)}</>;
 }
 
 export function ChatRichText({ text }: { text: string }) {
@@ -211,6 +300,17 @@ export function ChatRichText({ text }: { text: string }) {
       const paragraph = paragraphs[p].trim();
       if (!paragraph) continue;
       const lines = paragraph.split("\n");
+      const tableLike =
+        lines.length >= 2 &&
+        lines.every((line) => line.includes("|")) &&
+        lines.some((line) => isTableSeparator(line));
+      if (tableLike) {
+        const table = MarkdownTable({ paragraph, keyId: `table-${i}-${p}` });
+        if (table) {
+          nodes.push(table);
+          continue;
+        }
+      }
       const listLike = lines.every((line) => /^\s*([-*•]|\d+[.)])\s+/.test(line));
       if (listLike) {
         nodes.push(
@@ -224,6 +324,22 @@ export function ChatRichText({ text }: { text: string }) {
               </li>
             ))}
           </ul>,
+        );
+        continue;
+      }
+      const heading = paragraph.match(/^(#{1,3})\s+(.+)$/);
+      if (heading) {
+        const level = heading[1].length;
+        const cls =
+          level === 1
+            ? "text-lg font-semibold leading-7"
+            : level === 2
+              ? "text-base font-semibold leading-7"
+              : "text-[15px] font-semibold leading-7";
+        nodes.push(
+          <p key={`h-${i}-${p}`} className={`wrap-anywhere text-foreground ${cls}`}>
+            {inlineNodes(heading[2].trim(), `h-${i}-${p}`)}
+          </p>,
         );
         continue;
       }

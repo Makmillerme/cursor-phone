@@ -130,10 +130,34 @@
   }
   body {
     @apply bg-background text-foreground;
+    overscroll-behavior: none;
+    overflow: hidden;
+    height: 100%;
+    width: 100%;
+    /* No browser pinch-zoom; app is fixed shell. */
+    touch-action: manipulation;
+    -ms-touch-action: manipulation;
   }
   html {
     @apply bg-background font-sans;
+    overscroll-behavior: none;
+    overflow: hidden;
+    height: 100%;
+    width: 100%;
+    touch-action: manipulation;
+    -ms-touch-action: manipulation;
   }
+}
+
+/* Long chat lists: skip offscreen layout/paint when possible. */
+[data-chat-msg] {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
+/* Chat scroller: isolate layout/paint from composer chrome updates. */
+[data-chat-scroll] {
+  contain: layout paint style;
 }
 
 [data-shell] {
@@ -145,12 +169,20 @@
   transform: translateX(-50%);
   overflow: hidden;
   isolation: isolate;
+  overscroll-behavior: none;
+  touch-action: manipulation;
+}
+
+.composer {
+  touch-action: none;
+  overscroll-behavior: none;
 }
 
 .composer textarea {
   field-sizing: fixed;
   max-height: 8rem;
   overflow-y: auto;
+  touch-action: pan-y;
   scrollbar-width: none;
 }
 
@@ -166,9 +198,17 @@
 
 [data-terminal] .xterm,
 [data-terminal] .xterm-viewport,
-[data-terminal] .xterm-scrollable-element {
+[data-terminal] .xterm-screen,
+[data-terminal] .xterm-scrollable-element,
+[data-terminal] canvas {
   overscroll-behavior: none;
-  touch-action: pan-y;
+  /* Custom attachTermTouch owns scroll/select; browser pan-y does not drive xterm 6. */
+  touch-action: none;
+}
+
+[data-terminal] .xterm {
+  width: 100%;
+  height: 100%;
 }
 
 .xterm {
@@ -197,23 +237,48 @@
   pointer-events: none !important;
 }
 
+/* Keep helper in-viewport so Android soft keyboard can attach; 16px avoids focus zoom. */
 .xterm .xterm-helper-textarea {
   position: fixed !important;
-  top: 0 !important;
   left: 0 !important;
-  width: 1px !important;
-  height: 1px !important;
-  opacity: 0;
-  pointer-events: none;
+  right: 0 !important;
+  bottom: 0 !important;
+  top: auto !important;
+  width: 100% !important;
+  height: 24px !important;
+  opacity: 0 !important;
+  font-size: 16px !important;
+  pointer-events: none !important;
+  z-index: 0 !important;
+  caret-color: transparent !important;
+}
+
+.xterm.focus .xterm-helper-textarea,
+.xterm .xterm-helper-textarea:focus {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+/* Horizontal strips (editor/terminal open-file tabs). */
+[data-editor-tabs],
+[data-h-scroll] {
+  touch-action: pan-x;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 [data-editor] {
   background: #1e1e1e;
+  overflow: hidden;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
 }
 
 [data-editor] .cm-theme,
 [data-editor] .cm-editor {
   height: 100%;
+  max-height: 100%;
+  overflow: hidden;
 }
 
 [data-editor] .cm-editor {
@@ -223,7 +288,11 @@
 
 [data-editor] .cm-scroller {
   font-family: var(--font-jetbrains), ui-monospace, monospace;
-  overflow: auto;
+  overflow: auto !important;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  height: 100%;
+  max-height: 100%;
 }
 
 [data-editor] .cm-gutters {

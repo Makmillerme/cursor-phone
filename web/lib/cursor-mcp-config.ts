@@ -185,21 +185,26 @@ export function ensureMobileMcp() {
   if (existsSync(script)) {
     const next = builtinMobileServer();
     const legacy = data.servers[LEGACY_PHONE_MCP_NAME];
-    if (legacy && !data.servers[MOBILE_MCP_NAME]) {
-      data.servers[MOBILE_MCP_NAME] = { ...legacy, ...next, disabled: legacy.disabled };
+    const mobile = data.servers[MOBILE_MCP_NAME];
+    // One browser MCP only — legacy cursor-phone duplicates ~50–60MB and slows ACP MCP lease.
+    if (legacy && !mobile) {
+      data.servers[MOBILE_MCP_NAME] = { ...next, disabled: legacy.disabled === true };
       changed = true;
     }
-    for (const id of [MOBILE_MCP_NAME, LEGACY_PHONE_MCP_NAME]) {
-      const prev = data.servers[id];
-      const same =
-        prev &&
-        prev.command === next.command &&
-        JSON.stringify(prev.args ?? []) === JSON.stringify(next.args ?? []) &&
-        JSON.stringify(prev.env ?? {}) === JSON.stringify(next.env ?? {});
-      if (!same) {
-        data.servers[id] = prev?.disabled === true ? { ...next, disabled: true } : next;
-        changed = true;
-      }
+    if (data.servers[LEGACY_PHONE_MCP_NAME]) {
+      delete data.servers[LEGACY_PHONE_MCP_NAME];
+      changed = true;
+    }
+    const prev = data.servers[MOBILE_MCP_NAME];
+    const same =
+      prev &&
+      prev.command === next.command &&
+      JSON.stringify(prev.args ?? []) === JSON.stringify(next.args ?? []) &&
+      JSON.stringify(prev.env ?? {}) === JSON.stringify(next.env ?? {}) &&
+      prev.disabled !== true;
+    if (!same) {
+      data.servers[MOBILE_MCP_NAME] = prev?.disabled === true ? { ...next, disabled: true } : next;
+      changed = true;
     }
   }
   if (ensureSerenaForPhoneWorkspace(data)) changed = true;

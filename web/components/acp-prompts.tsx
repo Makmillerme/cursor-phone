@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { useI18n } from "@/components/i18n-provider";
@@ -122,7 +122,10 @@ export function PlanPrompt({
   overview,
   plan,
   todos,
+  relativePath,
+  built = false,
   onDone,
+  onBuild,
 }: {
   open: boolean;
   requestId: number;
@@ -130,89 +133,164 @@ export function PlanPrompt({
   overview?: string;
   plan: string;
   todos: PlanTodo[];
+  relativePath?: string | null;
+  /** After Build started: keep View, hide Build. */
+  built?: boolean;
   onDone: () => void;
+  onBuild?: () => void;
 }) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
-  const doneRef = useRef(false);
+  const [path, setPath] = useState<string | null>(relativePath ?? null);
+  const acceptedRef = useRef(requestId <= 0);
+  useEffect(() => {
+    if (relativePath) setPath(relativePath);
+  }, [relativePath]);
+  useEffect(() => {
+    acceptedRef.current = requestId <= 0;
+  }, [requestId]);
+  // Preview = plan body only (overview is Cursor meta; do not repeat under the title).
+  const previewSource = plan.trim();
+  const preview = previewSource.slice(0, 480);
+  const truncated = previewSource.length > preview.length;
 
-  async function finish(decision: "accepted" | "rejected") {
-    if (doneRef.current || busy) return;
-    doneRef.current = true;
+  async function ensureSaved() {
+    if (path) return path;
+    const response = await fetch("/api/chat/client", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "plan-preview",
+        requestId,
+        name,
+        overview,
+        plan,
+        todos,
+      }),
+    });
+    const body = (await response.json().catch(() => ({}))) as {
+      relative?: string;
+      error?: string;
+    };
+    if (!response.ok || !body.relative) {
+      throw new Error(body.error || t("acp.planFail"));
+    }
+    setPath(body.relative);
+    return body.relative;
+  }
+
+  async function acceptIfNeeded() {
+    if (acceptedRef.current || requestId <= 0) {
+      acceptedRef.current = true;
+      return path ?? (await ensureSaved());
+    }
+    const relative = await ensureSaved();
+    const response = await fetch("/api/chat/client", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "plan",
+        requestId,
+        outcome: { outcome: "accepted" },
+        name,
+        overview,
+        plan,
+        todos,
+      }),
+    });
+    const body = (await response.json().catch(() => ({}))) as {
+      error?: string;
+      relative?: string;
+    };
+    if (!response.ok) throw new Error(body.error || t("acp.planFail"));
+    acceptedRef.current = true;
+    if (body.relative) setPath(body.relative);
+    return body.relative ?? relative;
+  }
+
+  async function viewPlan() {
+    if (busy) return;
     setBusy(true);
     try {
-      const response = await fetch("/api/chat/client", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          kind: "plan",
-          requestId,
-          outcome: { outcome: decision },
-          name,
-          overview,
-          plan,
-          todos,
+      const openPath = path || (await ensureSaved());
+      // Accept ACP in the background so the turn is not stuck; chat stays usable.
+      if (requestId > 0 && !acceptedRef.current) {
+        void acceptIfNeeded().catch(() => undefined);
+      }
+      window.dispatchEvent(
+        new CustomEvent("cursor-mobile-open-file", {
+          detail: { path: openPath, reveal: true },
         }),
-      });
-      const body = (await response.json().catch(() => ({}))) as { error?: string };
-      if (!response.ok) throw new Error(body.error || t("acp.planFail"));
-      onDone();
+      );
     } catch (error) {
-      doneRef.current = false;
       toast.error(error instanceof Error ? error.message : t("acp.planFail"));
     } finally {
       setBusy(false);
     }
   }
 
+  async function build() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const openPath = await acceptIfNeeded();
+      onBuild?.();
+      // Keep preview in chronology; parent marks built and hides Build.
+      if (openPath) {
+        window.dispatchEvent(
+          new CustomEvent("cursor-mobile-open-file", {
+            detail: { path: openPath, reveal: false },
+          }),
+        );
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t("acp.planFail"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!open) return null;
+
   return (
-    <Sheet
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) void finish("rejected");
-      }}
-    >
-      <SheetContent
-        side="bottom"
-        className="flex h-[85dvh] max-h-[85dvh] flex-col gap-3 overflow-hidden p-4"
-      >
-        <SheetHeader className="shrink-0">
-          <SheetTitle>{name || t("acp.planTitle")}</SheetTitle>
-          {overview ? <SheetDescription>{overview}</SheetDescription> : null}
-        </SheetHeader>
-        <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border p-3">
-          <pre className="whitespace-pre-wrap font-sans text-sm leading-6">{plan}</pre>
-          {todos.length > 0 ? (
-            <ul className="mt-3 flex flex-col gap-1 text-xs text-muted-foreground">
-              {todos.map((todo) => (
-                <li key={todo.id}>
-                  [{todo.status}] {todo.content}
-                </li>
-              ))}
-            </ul>
-          ) : null}
-        </div>
-        <SheetFooter className="shrink-0 flex-row gap-2">
+    <div className="mb-1 flex flex-col gap-3 rounded-2xl border border-border/80 bg-muted/25 p-3">
+      <p className="text-sm font-semibold text-foreground">{name || t("acp.planTitle")}</p>
+      <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded-xl border border-border/60 bg-background/60 p-3 font-sans text-[13px] leading-5 text-foreground/90">
+        {preview || t("acp.planTitle")}
+        {truncated ? "…" : ""}
+      </pre>
+      {todos.length > 0 ? (
+        <ul className="flex flex-col gap-1 text-[11px] text-muted-foreground">
+          {todos.slice(0, 4).map((todo) => (
+            <li key={todo.id}>
+              [{todo.status}] {todo.content}
+            </li>
+          ))}
+          {todos.length > 4 ? <li>+{todos.length - 4}</li> : null}
+        </ul>
+      ) : null}
+      <div className="flex items-center justify-between gap-3 pt-0.5">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void viewPlan()}
+          className="text-sm font-medium text-white/90 underline-offset-2 hover:underline disabled:opacity-50"
+        >
+          {t("acp.viewPlan")}
+        </button>
+        {!built ? (
           <Button
             type="button"
-            variant="ghost"
-            className="flex-1"
+            size="sm"
             disabled={busy}
-            onClick={() => void finish("rejected")}
+            onClick={() => void build()}
+            className="h-8 rounded-full border border-amber-400/80 bg-amber-600 px-4 text-amber-50 hover:bg-amber-500"
           >
-            {t("acp.reject")}
+            {t("acp.build")}
           </Button>
-          <Button
-            type="button"
-            className="flex-1"
-            disabled={busy}
-            onClick={() => void finish("accepted")}
-          >
-            {t("acp.accept")}
-          </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+        ) : null}
+      </div>
+    </div>
   );
 }
 

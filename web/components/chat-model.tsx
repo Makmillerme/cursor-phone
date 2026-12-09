@@ -1,18 +1,23 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, startTransition, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 
 import { useI18n } from "@/components/i18n-provider";
 import { prepareAttachment, type PreparedPhoto } from "@/components/photos";
 import { openInBrowser } from "@/lib/browser-open";
 import { logClientError } from "@/lib/client-log";
+import { clearComposerDraft, readComposerDraft, writeComposerDraft } from "@/lib/composer-draft";
+import { findCatalogCommands } from "@/lib/composer-tokens";
+import { extractPlanPathFromText, isPlanMarkdownPath, parsePlanMarkdown } from "@/lib/plan-parse";
 import {
+  appendNotice,
   appendText,
   appendThought,
   appendImageStep,
   finalizeToolParts,
   legacyFromParts,
+  looksLikeSummarization,
   partsFromLegacy,
   upsertTool,
   type AssistantPart,
@@ -46,6 +51,8 @@ type Assistant = {
   steps: ChatStep[];
   parts: AssistantPart[];
   pending: boolean;
+  startedAt?: number;
+  endedAt?: number;
 };
 
 function withParts(message: Assistant, parts: AssistantPart[]): Assistant {
@@ -107,6 +114,12 @@ export type AcpPlanPrompt = {
   overview?: string;
   plan: string;
   todos: { id: string; content: string; status: string }[];
+  relative?: string | null;
+  planUri?: string | null;
+  /** Message id after which the card sits in chat chronology (desktop/CLI parity). */
+  afterMessageId?: string | null;
+  /** After Build: keep preview/View, hide Build; freeze chronology. */
+  built?: boolean;
 };
 
 export type AcpPermissionPrompt = {
@@ -201,6 +214,8 @@ type ChatModel = {
   removePhoto: (id: string) => void;
   insert: (path: string) => void;
   send: () => void;
+  /** Accept plan UX: switch to agent and start implementing. */
+  buildPlan: (input?: { path?: string | null }) => void;
   stop: () => void;
   editAndResend: (messageId: string, input: {
     text: string;
@@ -228,6 +243,76 @@ type ChatModel = {
 
 const LIVE = "live";
 
+async function workspaceThreadKey() {
+  try {
+    const response = await fetch("/api/workspace", { cache: "no-store" });
+    const body = (await response.json()) as { workspace?: string | null; label?: string | null };
+    return body.workspace || body.label || "default";
+  } catch {
+    return "default";
+  }
+}
+
+function lastThreadStorageKey(workspace: string) {
+  return `cursor-mobile:last-thread:${workspace}`;
+}
+
+function lastModelStorageKey(workspace: string) {
+  return `cursor-mobile:last-model:${workspace}`;
+}
+
+type LastModelPrefs = {
+  model?: string;
+  reasoning_effort?: string;
+  fast?: string;
+};
+
+function readLastModelPrefs(workspace: string): LastModelPrefs {
+  try {
+    const raw = localStorage.getItem(lastModelStorageKey(workspace));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as LastModelPrefs;
+    return {
+      model: typeof parsed.model === "string" ? parsed.model : undefined,
+      reasoning_effort:
+        typeof parsed.reasoning_effort === "string" ? parsed.reasoning_effort : undefined,
+      fast: typeof parsed.fast === "string" ? parsed.fast : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function writeLastModelPrefs(workspace: string, config: Record<string, string>) {
+  const payload: LastModelPrefs = {};
+  if (config.model) payload.model = config.model;
+  if (config.reasoning_effort) payload.reasoning_effort = config.reasoning_effort;
+  if (config.fast) payload.fast = config.fast;
+  if (!payload.model) return;
+  try {
+    localStorage.setItem(lastModelStorageKey(workspace), JSON.stringify(payload));
+  } catch {
+    /* ignore quota */
+  }
+}
+
+function readLastThreadId(workspace: string) {
+  try {
+    return localStorage.getItem(lastThreadStorageKey(workspace));
+  } catch {
+    return null;
+  }
+}
+
+function writeLastThreadId(workspace: string, id: string) {
+  if (!id || id === LIVE) return;
+  try {
+    localStorage.setItem(lastThreadStorageKey(workspace), id);
+  } catch {
+    /* ignore quota */
+  }
+}
+
 type Translate = (key: MessageKey, vars?: Record<string, string | number>) => string;
 
 function pickerFromCatalog(
@@ -243,7 +328,18 @@ function pickerFromCatalog(
     (catalog.models.some((item) => item.id === raw) ? raw : "") ||
     catalog.model;
   const isAutoFamily = family === "auto" || family === "default";
-  const effortOptions = isAutoFamily ? [] : (catalog.efforts[family] ?? []);
+  let effortOptions = isAutoFamily ? [] : [...(catalog.efforts[family] ?? [])];
+  if (effortOptions.length === 0) {
+    // Auto / models without parsed variant slugs: still show a reasoning ladder in the picker.
+    const pooled = new Map<string, string>();
+    for (const rows of Object.values(catalog.efforts)) {
+      for (const row of rows) pooled.set(row.value, row.name);
+    }
+    if (pooled.size === 0) {
+      for (const value of ["low", "medium", "high", "xhigh"]) pooled.set(value, value);
+    }
+    effortOptions = [...pooled.entries()].map(([value, name]) => ({ value, name }));
+  }
   const requested = config.reasoning_effort || parsed.effort || "";
   const effort = effortOptions.some((item) => item.value === requested)
     ? requested
@@ -284,9 +380,40 @@ function pickerFromCatalog(
   };
 }
 
-function applyCatalog(thread: ThreadView, catalog: Catalog, t: Translate): ThreadView {
+function resolvePrefModel(catalog: Catalog, prefsModel: string | undefined) {
+  const raw = prefsModel?.trim() || "";
+  if (!raw) return "";
+  if (catalog.models.some((item) => item.id === raw)) return raw;
+  // Auto is `default` in CLI catalog, sometimes `auto`.
+  if (raw === "auto" || raw === "default") {
+    const hit = catalog.models.find((item) => item.id === "default" || item.id === "auto");
+    return hit?.id || "";
+  }
+  return "";
+}
+
+function applyCatalog(
+  thread: ThreadView,
+  catalog: Catalog,
+  t: Translate,
+  prefs: LastModelPrefs = {},
+  forcePrefs = false,
+): ThreadView {
   const acpModel = thread.configs.find((item) => item.id === "model")?.currentValue ?? "";
-  const next = pickerFromCatalog(catalog, t, thread.config, thread.config.model || acpModel);
+  const seeded: Record<string, string> = { ...thread.config };
+  const prefModel = resolvePrefModel(catalog, prefs.model);
+  const empty = !seeded.model?.trim();
+  if (prefModel && (forcePrefs || empty)) {
+    seeded.model = prefModel;
+    if (prefs.reasoning_effort) seeded.reasoning_effort = prefs.reasoning_effort;
+    if (prefs.fast) seeded.fast = prefs.fast;
+  } else {
+    if (!seeded.reasoning_effort?.trim() && prefs.reasoning_effort) {
+      seeded.reasoning_effort = prefs.reasoning_effort;
+    }
+    if (!seeded.fast?.trim() && prefs.fast) seeded.fast = prefs.fast;
+  }
+  const next = pickerFromCatalog(catalog, t, seeded, seeded.model || acpModel);
   return { ...thread, models: next.models, configs: next.configs, config: next.config };
 }
 
@@ -353,7 +480,13 @@ const ChatContext = createContext<ChatModel | null>(null);
 
 function messageFrom(row: TranscriptMessage): ChatMessage {
   if (row.role === "user") {
-    return { id: crypto.randomUUID(), role: "user", text: row.text, images: [], files: [] };
+    return {
+      id: crypto.randomUUID(),
+      role: "user",
+      text: row.text,
+      images: Array.isArray(row.images) ? row.images.filter((v) => typeof v === "string") : [],
+      files: Array.isArray(row.files) ? row.files.filter((v) => typeof v === "string") : [],
+    };
   }
   const parts = finalizeToolParts(
     partsFromLegacy({
@@ -373,6 +506,8 @@ function messageFrom(row: TranscriptMessage): ChatMessage {
     steps: legacy.steps,
     parts,
     pending: false,
+    ...(typeof row.startedAt === "number" ? { startedAt: row.startedAt } : {}),
+    ...(typeof row.endedAt === "number" ? { endedAt: row.endedAt } : {}),
   };
 }
 
@@ -408,6 +543,32 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
   const [tasks, setTasks] = useState<AcpTask[]>([]);
   const activeRef = useRef(LIVE);
   const busyRef = useRef(new Set<string>());
+  const workspaceKeyRef = useRef("default");
+  const draftRef = useRef("");
+  const draftTimerRef = useRef<number | null>(null);
+  const threadsRef = useRef(threads);
+  threadsRef.current = threads;
+  const planAfterMessageId = () =>
+    threadsRef.current[activeRef.current]?.messages.at(-1)?.id ?? null;
+
+  /** Merge plan card updates: freeze chronology anchor + built so Build work stays below. */
+  function mergePlanPrompt(next: AcpPlanPrompt) {
+    setPlanPrompt((current) => {
+      if (!current) {
+        return {
+          ...next,
+          afterMessageId: next.afterMessageId ?? planAfterMessageId(),
+          built: Boolean(next.built),
+        };
+      }
+      return {
+        ...current,
+        ...next,
+        afterMessageId: current.afterMessageId ?? next.afterMessageId ?? planAfterMessageId(),
+        built: Boolean(current.built || next.built),
+      };
+    });
+  }
   const abortRef = useRef(new Map<string, AbortController>());
   const haltRef = useRef(new Set<string>());
   const jumpRef = useRef(new Map<string, QueuedPrompt>());
@@ -421,7 +582,23 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     skill?: string;
   } | null>(null);
   const catalogRef = useRef<Catalog | null>(null);
+  const prefsRef = useRef<LastModelPrefs>({});
   activeRef.current = activeId;
+
+  useEffect(() => {
+    void workspaceThreadKey().then((workspace) => {
+      workspaceKeyRef.current = workspace;
+      const id = activeRef.current;
+      const saved = readComposerDraft(workspace, id);
+      if (!saved) return;
+      if (!draftRef.current.trim()) draftRef.current = saved;
+      setThreads((current) => {
+        const thread = current[id];
+        if (!thread || thread.draft.trim()) return current;
+        return { ...current, [id]: { ...thread, draft: saved } };
+      });
+    });
+  }, []);
 
   const commandsRef = useRef<SessionCommand[]>([]);
 
@@ -450,7 +627,9 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
 
   function fresh(prompts: string[] = [], replay: TranscriptMessage[] = []) {
     const thread = emptyThread(prompts, replay);
-    const withCatalog = catalogRef.current ? applyCatalog(thread, catalogRef.current, t) : thread;
+    const withCatalog = catalogRef.current
+      ? applyCatalog(thread, catalogRef.current, t, prefsRef.current, true)
+      : thread;
     return commandsRef.current.length > 0
       ? { ...withCatalog, commands: commandsRef.current }
       : withCatalog;
@@ -464,8 +643,23 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     });
   }
 
+  function wipeDraftPersist(id: string) {
+    if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+    clearComposerDraft(workspaceKeyRef.current, id);
+    if (id === activeRef.current) draftRef.current = "";
+  }
+
   function setDraft(value: string) {
-    patch(activeRef.current, (thread) => ({ ...thread, draft: value }));
+    const id = activeRef.current;
+    // Keep send()/persist in sync even while React defers the tree update.
+    draftRef.current = value;
+    startTransition(() => {
+      patch(id, (thread) => (thread.draft === value ? thread : { ...thread, draft: value }));
+    });
+    if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+    draftTimerRef.current = window.setTimeout(() => {
+      writeComposerDraft(workspaceKeyRef.current, id, value);
+    }, 250);
   }
 
   function setMode(id: string) {
@@ -477,13 +671,27 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
   }
 
   function setConfig(id: string, value: string) {
+    let saved: Record<string, string> | null = null;
     patch(activeRef.current, (thread) => {
       const config = { ...thread.config, [id]: value };
       const catalog = catalogRef.current;
-      if (!catalog) return { ...thread, config };
+      if (!catalog) {
+        saved = config;
+        return { ...thread, config };
+      }
       const next = pickerFromCatalog(catalog, t, config);
+      saved = next.config;
       return { ...thread, config: next.config, configs: next.configs, models: next.models };
     });
+    if (saved && (id === "model" || id === "reasoning_effort" || id === "fast")) {
+      const snapshot: Record<string, string> = saved;
+      prefsRef.current = {
+        model: snapshot.model,
+        reasoning_effort: snapshot.reasoning_effort,
+        fast: snapshot.fast,
+      };
+      void workspaceThreadKey().then((workspace) => writeLastModelPrefs(workspace, snapshot));
+    }
   }
 
   function pickConfig(config: Record<string, string>) {
@@ -520,18 +728,44 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       setup.configs?.find((item) => item.id === "model")?.currentValue ||
       thread.config.model ||
       "";
+    const fillContext = (rows: ChatModelInfo[], source: ChatModelInfo[]) => {
+      if (!source.length) return rows;
+      const byId = new Map(source.map((item) => [item.id, item.context]));
+      return rows.map((row) => {
+        if (typeof row.context === "number" && row.context > 0) return row;
+        const ctx = byId.get(row.id);
+        return typeof ctx === "number" && ctx > 0 ? { ...row, context: ctx } : row;
+      });
+    };
+    const catalogModels = catalogRef.current?.models ?? [];
+    const contextSource = [
+      ...catalogModels,
+      ...thread.models,
+      ...(setup.models ?? []),
+    ];
+    const setupModels =
+      setup.models && setup.models.length > 0
+        ? fillContext(setup.models, contextSource)
+        : setup.models;
     const grouped =
       catalogRef.current ??
-      (setup.models && setup.models.length > 0 ? groupModelCatalog(setup.models, acpModel) : null);
+      (setupModels && setupModels.length > 0 ? groupModelCatalog(setupModels, acpModel) : null);
     const config = { ...thread.config };
     if (grouped) {
       if (!catalogRef.current) catalogRef.current = grouped;
+      else if (catalogRef.current) {
+        // Keep known context windows when ACP re-sends null-context rows.
+        catalogRef.current = {
+          ...catalogRef.current,
+          models: fillContext(catalogRef.current.models, contextSource),
+        };
+      }
       const next = pickerFromCatalog(grouped, t, config, acpModel);
       return {
         ...thread,
         modes: setup.modes && setup.modes.length > 0 ? setup.modes : thread.modes,
         configs: next.configs,
-        models: next.models,
+        models: fillContext(next.models, contextSource),
         commands,
         config: next.config,
       };
@@ -544,7 +778,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       ...thread,
       modes: setup.modes && setup.modes.length > 0 ? setup.modes : thread.modes,
       configs,
-      models: setup.models && setup.models.length > 0 ? setup.models : thread.models,
+      models: setupModels && setupModels.length > 0 ? setupModels : thread.models,
       commands,
       config,
     };
@@ -604,22 +838,67 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
   }
 
   function insert(path: string) {
-    patch(activeRef.current, (thread) => ({
-      ...thread,
-      draft: thread.draft ? `${thread.draft} @${path}` : `@${path}`,
-    }));
+    const clean = path.trim();
+    if (!clean) return;
+    const token = clean.startsWith("@") ? clean : `@${clean}`;
+    patch(activeRef.current, (thread) => {
+      const draft = thread.draft.trimEnd();
+      const next = draft ? `${draft} ${token}` : token;
+      draftRef.current = next;
+      return { ...thread, draft: next };
+    });
   }
 
   function mergeReplay(thread: ThreadView, replay: TranscriptMessage[]) {
     if (thread.busy) return thread;
+    if (replay.length === 0) return thread;
+    // Empty local view must accept user-only history (no assistant yet).
+    if (thread.messages.length === 0) {
+      return { ...thread, messages: replay.map(messageFrom) };
+    }
     const remoteAssist = replay.filter((message) => message.role === "assistant" && message.text.trim());
     if (remoteAssist.length === 0) return thread;
-    const localAssist = thread.messages.filter((message) => message.role === "assistant" && message.text.trim());
+    const localAssist = thread.messages.filter(
+      (message) => message.role === "assistant" && message.text.trim(),
+    );
     const remoteLen = remoteAssist.reduce((sum, message) => sum + message.text.length, 0);
     const localLen = localAssist.reduce((sum, message) => sum + message.text.length, 0);
+    const localParts = localAssist.filter(
+      (message) => message.role === "assistant" && message.parts.length > 0,
+    ).length;
+    const remoteParts = remoteAssist.filter((message) => {
+      if (message.role !== "assistant") return false;
+      return Array.isArray(message.parts) && message.parts.length > 0;
+    }).length;
+    // Keep chronological local parts (shell/tools interleaved) unless remote also has parts.
+    if (localParts > 0 && remoteParts === 0) return thread;
     if (remoteAssist.length < localAssist.length) return thread;
     if (remoteAssist.length === localAssist.length && remoteLen <= localLen) return thread;
-    return { ...thread, messages: replay.map(messageFrom) };
+    const remoteMessages = replay.map(messageFrom);
+    const localUsers = thread.messages.filter((message) => message.role === "user");
+    let userIndex = 0;
+    return {
+      ...thread,
+      messages: remoteMessages.map((message) => {
+        if (message.role !== "user") return message;
+        const local = localUsers[userIndex++];
+        if (!local || local.role !== "user") return message;
+        const remoteImages = message.images.length;
+        const localImages = local.images.length;
+        const remoteFiles = message.files.length;
+        const localFiles = local.files.length;
+        if (localImages > remoteImages || localFiles > remoteFiles) {
+          return {
+            ...message,
+            images: localImages > remoteImages ? local.images : message.images,
+            files: localFiles > remoteFiles ? local.files : message.files,
+          };
+        }
+        if (remoteImages > 0 || remoteFiles > 0) return message;
+        if (!localImages && !localFiles) return message;
+        return { ...message, images: local.images, files: local.files };
+      }),
+    };
   }
 
   function touchRecent(id: string) {
@@ -639,13 +918,41 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
   function openThread(id: string, prompts: string[], replay: TranscriptMessage[] = []) {
     activeRef.current = id;
     setActiveId(id);
+    setPlanPrompt(null);
+    setAskPrompt(null);
+    setPermissionPrompt(null);
     touchRecent(id);
+    const cachedDraft = readComposerDraft(workspaceKeyRef.current, id);
+    void workspaceThreadKey().then((workspace) => {
+      workspaceKeyRef.current = workspace;
+      writeLastThreadId(workspace, id);
+      const saved = readComposerDraft(workspace, id);
+      if (!saved || activeRef.current !== id) return;
+      if (!draftRef.current.trim()) draftRef.current = saved;
+      setThreads((current) => {
+        const thread = current[id];
+        if (!thread || thread.draft.trim()) return current;
+        return { ...current, [id]: { ...thread, draft: saved } };
+      });
+    });
     setThreads((current) => {
       const existing = current[id];
-      const updated = existing
-        ? { ...current, [id]: mergeReplay(existing, replay) }
-        : { ...current, [id]: fresh(prompts, replay) };
-      return pruneThreadViews(updated, id);
+      const hasPayload = replay.length > 0 || prompts.length > 0;
+      const idle = !existing || (!existing.busy && existing.queue.length === 0);
+      const keepDraft =
+        (existing?.draft?.trim() ? existing.draft : "") || cachedDraft || "";
+      draftRef.current = keepDraft;
+      const nextView =
+        idle && hasPayload
+          ? {
+              ...fresh(prompts, replay),
+              draft: keepDraft,
+              photos: existing?.photos ?? [],
+            }
+          : existing
+            ? { ...mergeReplay(existing, replay), draft: existing.draft.trim() ? existing.draft : keepDraft }
+            : { ...fresh(prompts, replay), draft: keepDraft };
+      return pruneThreadViews({ ...current, [id]: nextView }, id);
     });
   }
 
@@ -658,11 +965,14 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       const body = (await response.json()) as {
         thread?: { prompts?: string[]; messages?: TranscriptMessage[] };
       };
+      const prompts = body.thread?.prompts ?? [];
       const replay = (body.thread?.messages ?? []) as TranscriptMessage[];
-      if (replay.length === 0) return;
+      if (replay.length === 0 && prompts.length === 0) return;
       setThreads((current) => {
         const view = current[id];
-        if (!view) return { ...current, [id]: fresh(body.thread?.prompts ?? [], replay) };
+        if (!view || (view.messages.length === 0 && !view.busy && view.queue.length === 0)) {
+          return { ...current, [id]: fresh(prompts, replay) };
+        }
         const next = mergeReplay(view, replay);
         if (next === view) return current;
         return { ...current, [id]: next };
@@ -721,16 +1031,24 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     const load = (retries: number): Promise<void> =>
       fetch("/api/catalog", { cache: "no-store" })
       .then((response) => response.json())
-      .then((catalog: Catalog) => {
+      .then(async (catalog: Catalog) => {
         if (cancelled) return;
         if (!catalog.models?.length) {
           if (retries > 0) setTimeout(() => void load(retries - 1), 4000);
           return;
         }
         catalogRef.current = catalog;
+        const workspace = await workspaceThreadKey();
+        if (cancelled) return;
+        const prefs = readLastModelPrefs(workspace);
+        prefsRef.current = prefs;
         setThreads((current) => {
           const next: Record<string, ThreadView> = {};
-          for (const [id, thread] of Object.entries(current)) next[id] = applyCatalog(thread, catalog, t);
+          for (const [id, thread] of Object.entries(current)) {
+            // LIVE / empty model: restore last pick (incl. Auto/`default`).
+            const force = id === LIVE || !thread.config.model?.trim();
+            next[id] = applyCatalog(thread, catalog, t, prefs, force);
+          }
           return next;
         });
       })
@@ -744,39 +1062,49 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
   }, []);
 
   useEffect(() => {
-    if (!autoNew || autoNewDone.current) return;
+    if (autoNewDone.current) return;
     autoNewDone.current = true;
-    void createThread()
-      .then(() => loadOptions())
-      .catch((error) => toast.error(error instanceof Error ? error.message : t("error.createThread")));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => {
-    if (autoNew) return;
     let cancelled = false;
-    void loadThreads()
-      .then(async (rows) => {
+    void (async () => {
+      try {
+        const workspace = await workspaceThreadKey();
+        const rows = await loadThreads();
         if (cancelled) return;
-        const latest = rows[0];
-        if (!latest || activeRef.current !== LIVE) return;
-        activeRef.current = latest.id;
-        setActiveId(latest.id);
-        touchRecent(latest.id);
-        setThreads((current) => {
-          const replay = (latest.messages ?? []) as TranscriptMessage[];
-          const existing = current[latest.id];
-          const updated = existing
-            ? { ...current, [latest.id]: mergeReplay(existing, replay) }
-            : { ...current, [latest.id]: fresh(latest.prompts, replay) };
-          return pruneThreadViews(updated, latest.id);
-        });
-        await hydrateActive();
-      })
-      .catch(() => undefined);
+        if (rows.length > 0) {
+          const preferred = readLastThreadId(workspace);
+          const pick = rows.find((thread) => thread.id === preferred) ?? rows[0];
+          if (!pick || activeRef.current !== LIVE) return;
+          activeRef.current = pick.id;
+          setActiveId(pick.id);
+          touchRecent(pick.id);
+          writeLastThreadId(workspace, pick.id);
+          setThreads((current) => {
+            const replay = (pick.messages ?? []) as TranscriptMessage[];
+            const existing = current[pick.id];
+            const updated = existing
+              ? { ...current, [pick.id]: mergeReplay(existing, replay) }
+              : { ...current, [pick.id]: fresh(pick.prompts, replay) };
+            return pruneThreadViews(updated, pick.id);
+          });
+          await hydrateActive();
+          await loadOptions();
+          return;
+        }
+        // Empty workspace: create first thread only when entering via launcher/picker.
+        if (autoNew) {
+          await createThread();
+          await loadOptions();
+        }
+      } catch (error) {
+        if (autoNew) {
+          toast.error(error instanceof Error ? error.message : t("error.createThread"));
+        }
+      }
+    })();
     return () => {
       cancelled = true;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hydrateActive]);
 
   useEffect(() => {
@@ -823,6 +1151,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     activeRef.current = body.id;
     setActiveId(body.id);
     touchRecent(body.id);
+    void workspaceThreadKey().then((workspace) => writeLastThreadId(workspace, body.id!));
     setThreads((current) => pruneThreadViews({ ...current, [body.id!]: fresh() }, body.id!));
     upsertThread({
       id: body.id,
@@ -863,6 +1192,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     haltRef.current.delete(box);
     busyRef.current.add(box);
     const assistantId = crypto.randomUUID();
+    wipeDraftPersist(box);
     patch(box, (thread) => ({
       ...thread,
       draft: "",
@@ -880,6 +1210,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
           steps: [],
           parts: [],
           pending: true,
+          startedAt: Date.now(),
         },
       ],
     }));
@@ -901,8 +1232,18 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
         ...thread,
         messages: patchAssistant(thread.messages, assistantId, (message) => {
           let parts = message.parts;
-          if (thoughtChunk) parts = appendThought(parts, thoughtChunk);
-          if (textChunk) parts = appendText(parts, textChunk);
+          if (thoughtChunk) {
+            parts = appendThought(parts, thoughtChunk);
+            if (looksLikeSummarization(thoughtChunk)) {
+              parts = appendNotice(parts, "summarizing", "summary");
+            }
+          }
+          if (textChunk) {
+            parts = appendText(parts, textChunk);
+            if (looksLikeSummarization(textChunk)) {
+              parts = appendNotice(parts, "summarizing", "summary");
+            }
+          }
           return withParts(message, parts);
         }),
       }));
@@ -1043,6 +1384,51 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
                   return withParts(message, upsertTool(message.parts, step));
                 }),
               }));
+              // Native CreatePlan (and any tool that emits *.plan.md): show non-blocking plan card.
+              const title = event.title || "";
+              const mergedPaths = event.paths.length
+                ? event.paths
+                : [];
+              const planPath =
+                mergedPaths.find((item) => isPlanMarkdownPath(item)) ||
+                extractPlanPathFromText(title) ||
+                (/create\s*plan/i.test(title) ? mergedPaths[0] : undefined);
+              const toolDone = /^(completed|success|done|ok)$/i.test(toolStatus);
+              if (planPath && toolDone) {
+                void (async () => {
+                  try {
+                    const response = await fetch(
+                      `/api/files?edit=1&path=${encodeURIComponent(planPath)}`,
+                      { cache: "no-store" },
+                    );
+                    const body = (await response.json()) as {
+                      text?: string;
+                      path?: string;
+                    };
+                    if (!response.ok || typeof body.text !== "string") return;
+                    const parsed = parsePlanMarkdown(body.text);
+                    const openPath = body.path || planPath;
+                    mergePlanPrompt({
+                      requestId: 0,
+                      name: parsed.name,
+                      overview: parsed.overview,
+                      plan: parsed.plan,
+                      todos: parsed.todos,
+                      relative: openPath,
+                      planUri: null,
+                      afterMessageId: planAfterMessageId(),
+                    });
+                    if (parsed.todos.length) setTodos(parsed.todos);
+                    window.dispatchEvent(
+                      new CustomEvent("cursor-mobile-open-file", {
+                        detail: { path: openPath, reveal: false },
+                      }),
+                    );
+                  } catch {
+                    /* ignore missing plan file */
+                  }
+                })();
+              }
             } else if (event.type === "ask") {
               flushBuffers();
               setAskPrompt({
@@ -1052,14 +1438,77 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
               });
             } else if (event.type === "plan") {
               flushBuffers();
-              setPlanPrompt({
+              const pendingPlan: AcpPlanPrompt = {
                 requestId: event.requestId,
                 name: event.name,
                 overview: event.overview,
                 plan: event.plan,
                 todos: event.todos,
-              });
+                relative: null,
+                planUri: null,
+                afterMessageId: planAfterMessageId(),
+              };
+              mergePlanPrompt(pendingPlan);
               if (event.todos.length) setTodos(event.todos);
+              // Save preview, preload editor quietly, and auto-accept ACP so chat stays usable
+              // without forcing Build. Card remains for View plan / Build.
+              void fetch("/api/chat/client", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  kind: "plan-preview",
+                  requestId: event.requestId,
+                  name: event.name,
+                  overview: event.overview,
+                  plan: event.plan,
+                  todos: event.todos,
+                }),
+              })
+                .then(async (response) => {
+                  const body = (await response.json().catch(() => ({}))) as {
+                    relative?: string;
+                    planUri?: string;
+                  };
+                  if (!response.ok || !body.relative) return;
+                  setPlanPrompt((current) =>
+                    current && current.requestId === event.requestId
+                      ? {
+                          ...current,
+                          relative: body.relative,
+                          planUri: body.planUri ?? null,
+                          afterMessageId: current.afterMessageId,
+                          built: current.built,
+                        }
+                      : current,
+                  );
+                  window.dispatchEvent(
+                    new CustomEvent("cursor-mobile-open-file", {
+                      detail: { path: body.relative, reveal: false },
+                    }),
+                  );
+                  void fetch("/api/chat/client", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      kind: "plan",
+                      requestId: event.requestId,
+                      outcome: { outcome: "accepted" },
+                      name: event.name,
+                      overview: event.overview,
+                      plan: event.plan,
+                      todos: event.todos,
+                    }),
+                  })
+                    .then(() => {
+                      setPlanPrompt((current) =>
+                        current && current.requestId === event.requestId
+                          ? { ...current, requestId: 0, afterMessageId: current.afterMessageId, built: current.built }
+                          : current,
+                      );
+                    })
+                    .catch(() => undefined);
+                })
+                .catch(() => undefined);
             } else if (event.type === "permission") {
               flushBuffers();
               setPermissionPrompt({
@@ -1128,8 +1577,15 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
           messages: patchAssistant(thread.messages, assistantId, (message) => {
             const status = haltRef.current.has(box) ? "cancelled" : "completed";
             return withParts(
-              { ...message, pending: false },
-              finalizeToolParts(message.parts, status),
+              { ...message, pending: false, endedAt: Date.now() },
+              finalizeToolParts(
+                message.parts.map((part) =>
+                  part.kind === "notice" && part.text === "summarizing"
+                    ? { ...part, text: "summarized" }
+                    : part,
+                ),
+                status,
+              ),
             );
           }),
         }));
@@ -1167,6 +1623,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     config: Record<string, string>;
     skill?: string;
   }) {
+    wipeDraftPersist(edit.origin);
     patch(edit.origin, (thread) => {
       const index = thread.messages.findIndex((message) => message.id === edit.messageId);
       if (index < 0) return thread;
@@ -1220,10 +1677,45 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     applyEditAndRun(payload);
   }
 
+  function buildPlan(input?: { path?: string | null }) {
+    const origin = activeRef.current;
+    const view = threads[origin];
+    const rel = (input?.path || "").trim().replace(/^@/, "");
+    const prompt = rel ? t("acp.buildPrompt", { path: rel }) : t("acp.buildPromptBare");
+    // Keep card in chronology; hide Build. New messages render below the frozen anchor.
+    setPlanPrompt((current) => (current ? { ...current, built: true } : current));
+    draftRef.current = "";
+    wipeDraftPersist(origin);
+    const config = view
+      ? withVisibleModels(view.configs, view.models, view.config, hiddenModels, catalogRef.current?.variants ?? []).config
+      : {};
+    if (view?.busy || busyRef.current.has(origin)) {
+      const item: QueuedPrompt = {
+        id: crypto.randomUUID(),
+        text: prompt,
+        photos: [],
+        modeId: "agent",
+        config,
+      };
+      patch(origin, (thread) => ({
+        ...thread,
+        modeId: "agent",
+        draft: "",
+        photos: [],
+        command: null,
+        queue: [...thread.queue, item],
+      }));
+      return;
+    }
+    patch(origin, (thread) => ({ ...thread, modeId: "agent", draft: "", photos: [], command: null }));
+    runPrompt({ origin, text: prompt, photos: [], modeId: "agent", config });
+  }
+
   function send() {
     const origin = activeRef.current;
     const view = threads[origin];
-    let typed = view?.draft.trim() ?? "";
+    // Prefer sync draftRef — startTransition may not have committed thread.draft yet.
+    let typed = (draftRef.current || view?.draft || "").trim();
     if (typed.startsWith("&")) {
       const cloud = typed.replace(/^&\s*/, "").trim();
       openInBrowser(
@@ -1237,22 +1729,10 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       return;
     }
     const rows = view?.commands ?? [];
-    const stored = view?.command ?? null;
-    const token = typed.match(/^\/([A-Za-z0-9_.:-]{1,64})(?=$|[\s\n])/)?.[1] ?? "";
-    const byName = rows.filter((item) => item.name === token);
-    const picked =
-      (stored ? rows.find((item) => commandKey(item) === stored) : undefined) ??
-      (byName.length === 1 ? byName[0] : undefined);
-    if (!picked && byName.length > 1) {
-      toast.message(t("error.dupCommand"));
-      return;
-    }
-    const name = picked?.name ?? null;
-    const typedCommand =
-      name !== null &&
-      (typed === `/${name}` || typed.startsWith(`/${name} `) || typed.startsWith(`/${name}\n`));
-    const text = typedCommand ? typed : name ? `/${name}${typed ? ` ${typed}` : ""}` : typed;
-    const skill = picked?.path || undefined;
+    const catalogHits = findCatalogCommands(typed, rows);
+    const text = typed;
+    // First skill path kept for queue/legacy; API expands all catalog slash skills in text.
+    const skill = catalogHits.find((item) => item.path)?.path || undefined;
     const page = explicitPage(text);
     if (page) openInBrowser(page, true);
     const photos = view?.photos ?? [];
@@ -1271,6 +1751,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
         config,
         skill,
       };
+      wipeDraftPersist(origin);
       patch(origin, (thread) => ({
         ...thread,
         draft: "",
@@ -1374,6 +1855,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     removePhoto,
     insert,
     send,
+    buildPlan,
     stop,
     editAndResend,
     queue: active.queue,

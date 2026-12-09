@@ -28,7 +28,18 @@ export async function readMessages(id: string): Promise<TranscriptMessage[] | nu
     try {
       const row = JSON.parse(line) as TranscriptMessage;
       if (row.role === "user" && typeof row.text === "string") {
-        messages.push({ role: "user", text: row.text });
+        const images = Array.isArray((row as { images?: unknown }).images)
+          ? ((row as { images: unknown[] }).images).filter((v): v is string => typeof v === "string" && v.length > 0)
+          : [];
+        const files = Array.isArray((row as { files?: unknown }).files)
+          ? ((row as { files: unknown[] }).files).filter((v): v is string => typeof v === "string" && v.length > 0)
+          : [];
+        messages.push({
+          role: "user",
+          text: row.text,
+          ...(images.length ? { images } : {}),
+          ...(files.length ? { files } : {}),
+        });
       } else if (row.role === "assistant" && typeof row.text === "string") {
         const steps = Array.isArray(row.steps) ? row.steps.flatMap(readStep) : [];
         const thought = typeof row.thought === "string" ? row.thought : "";
@@ -36,12 +47,20 @@ export async function readMessages(id: string): Promise<TranscriptMessage[] | nu
           ? ((row as { parts: TranscriptPart[] }).parts)
           : undefined;
         const parts = partsFromLegacy({ text: row.text, thought, steps, parts: rawParts });
+        const startedAt = typeof (row as { startedAt?: unknown }).startedAt === "number"
+          ? (row as { startedAt: number }).startedAt
+          : undefined;
+        const endedAt = typeof (row as { endedAt?: unknown }).endedAt === "number"
+          ? (row as { endedAt: number }).endedAt
+          : undefined;
         messages.push({
           role: "assistant",
           text: row.text,
           thought,
           steps,
           parts,
+          ...(startedAt !== undefined ? { startedAt } : {}),
+          ...(endedAt !== undefined ? { endedAt } : {}),
         });
       }
     } catch {

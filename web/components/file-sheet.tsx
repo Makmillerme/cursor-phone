@@ -14,10 +14,12 @@ import {
   PencilIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import { useI18n } from "@/components/i18n-provider";
+import { readExpandedFolders, writeExpandedFolders } from "@/lib/explorer-session";
+import type { GitDecorKind, GitStatusMap } from "@/lib/git-status-types";
 import {
   dropDir,
   loadDir,
@@ -47,6 +49,22 @@ import {
 } from "@/components/ui/sheet";
 
 type Item = { name: string; kind: "dir" | "file" };
+
+function gitDecorClass(kind?: GitDecorKind) {
+  switch (kind) {
+    case "untracked":
+    case "added":
+      return "text-[#73c991]";
+    case "modified":
+    case "renamed":
+      return "text-[#e2c08d]";
+    case "deleted":
+    case "conflict":
+      return "text-[#f14c4c]";
+    default:
+      return undefined;
+  }
+}
 
 type EditorState = {
   op: "create-file" | "create-dir" | "rename";
@@ -151,6 +169,7 @@ function FileRow({
   depth,
   selected,
   editor,
+  gitKind,
   onSelect,
   onOpen,
   onRename,
@@ -167,6 +186,7 @@ function FileRow({
   depth: number;
   selected: boolean;
   editor: EditorState | null;
+  gitKind?: GitDecorKind;
   onSelect: () => void;
   onOpen: () => void;
   onRename: () => void;
@@ -212,8 +232,11 @@ function FileRow({
           onOpen();
         }}
       >
-        <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="min-w-0 flex-1 truncate text-left" title={name}>
+        <FileIcon className={cn("size-3.5 shrink-0", gitDecorClass(gitKind) ?? "text-muted-foreground")} />
+        <span
+          className={cn("min-w-0 flex-1 truncate text-left", gitDecorClass(gitKind))}
+          title={name}
+        >
           {name}
         </span>
       </Button>
@@ -237,6 +260,10 @@ function DirNode({
   depth,
   selectedPath,
   editor,
+  expanded,
+  expandedPaths,
+  gitStatus,
+  onExpandedChange,
   onSelectPath,
   onOpenFile,
   setEditor,
@@ -248,25 +275,29 @@ function DirNode({
   depth: number;
   selectedPath: string;
   editor: EditorState | null;
+  expanded: boolean;
+  expandedPaths: Set<string>;
+  gitStatus: GitStatusMap;
+  onExpandedChange: (path: string, next: boolean) => void;
   onSelectPath: (path: string) => void;
   onOpenFile: (path: string) => void;
   setEditor: (next: EditorState | null) => void;
   submitEditor: () => void;
   t: (key: MessageKey) => string;
 }) {
-  const [expanded, setExpanded] = useState(false);
   const [dir, setDir] = useState<CachedDirectory | null>(() => peekDir(path));
   const [loading, setLoading] = useState(false);
   const selected = selectedPath === path;
   const renaming = editor?.op === "rename" && editor.path === path;
+  const gitKind = gitStatus[path];
 
   useEffect(() => subscribeDir((p, next) => {
     if (p === path) setDir(next);
   }), [path]);
 
   useEffect(() => {
-    if (editor && editor.op !== "rename" && editor.path === path) setExpanded(true);
-  }, [editor, path]);
+    if (editor && editor.op !== "rename" && editor.path === path) onExpandedChange(path, true);
+  }, [editor, onExpandedChange, path]);
 
   useEffect(() => {
     if (!expanded) return;
@@ -307,7 +338,7 @@ function DirNode({
     <Collapsible
       open={expanded}
       onOpenChange={(next) => {
-        setExpanded(next);
+        onExpandedChange(path, next);
         if (next) onSelectPath(path);
       }}
     >
@@ -329,11 +360,14 @@ function DirNode({
           className="h-7 min-w-0 flex-1 justify-start gap-1.5 rounded-md px-1.5 text-xs"
           onClick={() => {
             onSelectPath(path);
-            setExpanded(true);
+            onExpandedChange(path, true);
           }}
         >
-          <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate text-left" title={name}>
+          <FolderIcon className={cn("size-3.5 shrink-0", gitDecorClass(gitKind) ?? "text-muted-foreground")} />
+          <span
+            className={cn("min-w-0 flex-1 truncate text-left", gitDecorClass(gitKind))}
+            title={name}
+          >
             {name}
           </span>
         </Button>
@@ -375,6 +409,10 @@ function DirNode({
                 depth={depth + 1}
                 selectedPath={selectedPath}
                 editor={editor}
+                expanded={expandedPaths.has(childPath)}
+                expandedPaths={expandedPaths}
+                gitStatus={gitStatus}
+                onExpandedChange={onExpandedChange}
                 onSelectPath={onSelectPath}
                 onOpenFile={onOpenFile}
                 setEditor={setEditor}
@@ -391,6 +429,7 @@ function DirNode({
               depth={depth + 1}
               selected={selectedPath === childPath}
               editor={editor}
+              gitKind={gitStatus[childPath]}
               onSelect={() => onSelectPath(childPath)}
               onOpen={() => onOpenFile(childPath)}
               onRename={() => setEditor({ op: "rename", path: childPath, value: item.name })}
@@ -430,6 +469,32 @@ export function FileSheet({
   const [loading, setLoading] = useState(!peekDir(""));
   const [selectedPath, setSelectedPath] = useState("");
   const [editor, setEditor] = useState<EditorState | null>(null);
+  const [workspaceKey, setWorkspaceKey] = useState("");
+  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => new Set());
+  const [gitStatus, setGitStatus] = useState<GitStatusMap>({});
+
+  const onExpandedChange = useCallback(
+    (path: string, next: boolean) => {
+      setExpandedPaths((prev) => {
+        const copy = new Set(prev);
+        if (next) copy.add(path);
+        else copy.delete(path);
+        if (workspaceKey) writeExpandedFolders(workspaceKey, [...copy]);
+        return copy;
+      });
+    },
+    [workspaceKey],
+  );
+
+  const refreshGitStatus = useCallback(async () => {
+    try {
+      const response = await fetch("/api/git/status", { cache: "no-store" });
+      const body = (await response.json()) as { files?: GitStatusMap };
+      setGitStatus(body.files && typeof body.files === "object" ? body.files : {});
+    } catch {
+      setGitStatus({});
+    }
+  }, []);
 
   async function submitEditor() {
     if (!editor) return;
@@ -454,6 +519,7 @@ export function FileSheet({
     await loadDir(refreshPath, true).catch(() => undefined);
     if (refreshPath !== "") dropDir("");
     await loadRoot(true);
+    void refreshGitStatus();
   }
 
   async function loadRoot(force = false) {
@@ -478,16 +544,26 @@ export function FileSheet({
 
   useEffect(() => {
     void loadRoot().catch(() => undefined);
+    void fetch("/api/workspace", { cache: "no-store" })
+      .then(async (response) => {
+        const body = (await response.json()) as { workspace?: string | null };
+        const key = typeof body.workspace === "string" ? body.workspace : "";
+        setWorkspaceKey(key);
+        if (key) setExpandedPaths(new Set(readExpandedFolders(key)));
+      })
+      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
     if (!open) return;
     void refreshCachedDirs();
+    void refreshGitStatus();
     const timer = setInterval(() => {
       void refreshCachedDirs();
-    }, 1500);
+      void refreshGitStatus();
+    }, 2500);
     return () => clearInterval(timer);
-  }, [open]);
+  }, [open, refreshGitStatus]);
 
   function openFile(relativePath: string) {
     setOpen(false);
@@ -540,6 +616,7 @@ export function FileSheet({
         setOpen(next);
         if (!next) return;
         void refreshCachedDirs().catch(() => toast.error(t("files.openFail")));
+        void refreshGitStatus();
       }}
     >
       <SheetTrigger asChild>
@@ -620,6 +697,10 @@ export function FileSheet({
                     depth={0}
                     selectedPath={selectedPath}
                     editor={editor}
+                    expanded={expandedPaths.has(childPath)}
+                    expandedPaths={expandedPaths}
+                    gitStatus={gitStatus}
+                    onExpandedChange={onExpandedChange}
                     onSelectPath={setSelectedPath}
                     onOpenFile={openFile}
                     setEditor={setEditor}
@@ -635,6 +716,7 @@ export function FileSheet({
                   name={item.name}
                   depth={0}
                   selected={selectedPath === childPath}
+                  gitKind={gitStatus[childPath]}
                   editor={editor}
                   onSelect={() => setSelectedPath(childPath)}
                   onOpen={() => openFile(childPath)}

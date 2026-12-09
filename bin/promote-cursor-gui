@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Rebuild main Cursor Mobile GUI and restart web only. Requires explicit user approval in chat.
+exec /root/cursormobile/bin/start cursor promote "$@"

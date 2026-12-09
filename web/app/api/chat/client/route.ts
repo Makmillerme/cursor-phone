@@ -16,13 +16,36 @@ export async function POST(request: Request) {
   } catch {
     return Response.json({ error: "Некоректне тіло" }, { status: 400 });
   }
-  const requestId = typeof body.requestId === "number" ? body.requestId : Number(body.requestId);
-  if (!Number.isFinite(requestId)) {
-    return Response.json({ error: "Невірний requestId" }, { status: 400 });
-  }
   const kind = typeof body.kind === "string" ? body.kind : "";
   const outcome = body.outcome;
+  const requestId = typeof body.requestId === "number" ? body.requestId : Number(body.requestId);
   try {
+    if (kind === "plan-preview") {
+      const todos = Array.isArray(body.todos)
+        ? body.todos.flatMap((item) => {
+            if (!item || typeof item !== "object") return [];
+            const row = item as { id?: unknown; content?: unknown; status?: unknown };
+            if (typeof row.id !== "string" || typeof row.content !== "string") return [];
+            return [
+              {
+                id: row.id,
+                content: row.content,
+                status: typeof row.status === "string" ? row.status : "pending",
+              },
+            ];
+          })
+        : [];
+      const saved = saveWorkspacePlan({
+        name: typeof body.name === "string" ? body.name : undefined,
+        overview: typeof body.overview === "string" ? body.overview : undefined,
+        plan: typeof body.plan === "string" ? body.plan : "",
+        todos,
+      });
+      return Response.json({ ok: true, path: saved.path, relative: saved.relative, planUri: saved.planUri });
+    }
+    if (!Number.isFinite(requestId)) {
+      return Response.json({ error: "Невірний requestId" }, { status: 400 });
+    }
     if (kind === "plan") {
       const raw =
         outcome && typeof outcome === "object"
@@ -53,7 +76,7 @@ export async function POST(request: Request) {
         respondClientRequest(requestId, {
           outcome: { outcome: "accepted", planUri: saved.planUri },
         });
-        return Response.json({ ok: true, path: saved.path, planUri: saved.planUri });
+        return Response.json({ ok: true, path: saved.path, relative: saved.relative, planUri: saved.planUri });
       }
       respondClientRequest(requestId, {
         outcome: { outcome: decision === "cancelled" ? "cancelled" : "rejected" },

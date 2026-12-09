@@ -1,5 +1,12 @@
-import type { TranscriptStep } from "@/lib/chat-record";
+import type { TranscriptPart, TranscriptStep } from "@/lib/chat-record";
 import { acquire, interruptSession, type ChatEvent, type PromptImage } from "@/lib/agent-session";
+import {
+  appendText,
+  appendThought,
+  finalizeToolParts,
+  upsertTool,
+  type AssistantPart,
+} from "@/lib/assistant-parts";
 import type { PromptFile } from "@/lib/prompt-files";
 import { readSlashCatalog, skillPrompt } from "@/lib/slash-catalog";
 import { appendMessages } from "@/lib/transcript";
@@ -99,9 +106,35 @@ export async function POST(request: Request) {
     return Response.json({ error: "Порожнє повідомлення" }, { status: 400 });
   }
 
+  const catalog = await readSlashCatalog();
   let agentText = text;
-  if (skill) {
-    const row = (await readSlashCatalog()).find((item) => item.path === skill);
+  const expansions: string[] = [];
+  const used = new Set<string>();
+  let remainder = text;
+  for (const row of catalog) {
+    if (!row.path || !row.name) continue;
+    const key = row.name.toLowerCase();
+    if (used.has(key)) continue;
+    const escaped = row.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(?:^|[\\s\\n])/${escaped}(?=$|[\\s\\n])`);
+    if (!re.test(` ${text}`)) continue;
+    used.add(key);
+    const prefix = `/${row.name}`;
+    const at = text.indexOf(prefix);
+    const after = at >= 0 ? text.slice(at + prefix.length).trim() : "";
+    const args = (after.split("\n")[0] ?? "").trim();
+    expansions.push(skillPrompt(row.name, row.path, args));
+    remainder = remainder.replace(
+      new RegExp(`(^|[\\s\\n])/${escaped}(?=$|[\\s\\n])`, "g"),
+      "$1",
+    );
+  }
+  remainder = remainder.replace(/[ \t]+\n/g, "\n").replace(/[ \t]{2,}/g, " ").trim();
+  if (expansions.length > 0) {
+    agentText = expansions.join("\n\n");
+    if (remainder) agentText = `${agentText}\n\n${remainder}`;
+  } else if (skill) {
+    const row = catalog.find((item) => item.path === skill);
     if (!row?.name || !row.path) {
       return Response.json({ error: "Невідома команда" }, { status: 400 });
     }
@@ -132,22 +165,36 @@ export async function POST(request: Request) {
         }
       };
 
-      const assistant = { text: "", thought: "", steps: new Map<string, TranscriptStep>() };
+      const startedAt = Date.now();
+      const assistant = {
+        text: "",
+        thought: "",
+        steps: new Map<string, TranscriptStep>(),
+        parts: [] as AssistantPart[],
+      };
       let sessionId = "";
       const publish = (event: ChatEvent) => {
         if (event.type === "session") sessionId = event.id;
-        if (event.type === "text") assistant.text += event.text;
-        if (event.type === "thought") assistant.thought = (assistant.thought + event.text).slice(-800);
+        if (event.type === "text") {
+          assistant.text += event.text;
+          assistant.parts = appendText(assistant.parts, event.text);
+        }
+        if (event.type === "thought") {
+          assistant.thought = (assistant.thought + event.text).slice(-800);
+          assistant.parts = appendThought(assistant.parts, event.text);
+        }
         if (event.type === "tool") {
           const known = assistant.steps.get(event.id);
-          assistant.steps.set(event.id, {
+          const step: TranscriptStep = {
             id: event.id,
             title: event.title ?? known?.title ?? "інструмент",
             kind: event.kind ?? known?.kind ?? "other",
             status: event.status ?? known?.status ?? "in_progress",
             paths: event.paths.length > 0 ? event.paths : (known?.paths ?? []),
             urls: event.urls && event.urls.length > 0 ? event.urls : known?.urls,
-          });
+          };
+          assistant.steps.set(event.id, step);
+          assistant.parts = upsertTool(assistant.parts, step);
         }
         send(event);
       };
@@ -171,12 +218,20 @@ export async function POST(request: Request) {
         request.signal.removeEventListener("abort", onAbort);
         if (/^[0-9a-f-]{36}$/i.test(sessionId)) {
           await appendMessages(sessionId, [
-            { role: "user", text: text || (files.length ? "файл" : "фото") },
+            {
+              role: "user",
+              text: text || (files.length ? "файл" : images.length ? "фото" : ""),
+              images: images.map((image) => `data:${image.mimeType};base64,${image.data}`),
+              files: files.map((file) => file.name),
+            },
             {
               role: "assistant",
               text: assistant.text,
               thought: assistant.thought,
               steps: [...assistant.steps.values()],
+              parts: finalizeToolParts(assistant.parts, "completed") as TranscriptPart[],
+              startedAt,
+              endedAt: Date.now(),
               ...(turnId ? { turnId } : {}),
             },
           ]).catch(() => undefined);

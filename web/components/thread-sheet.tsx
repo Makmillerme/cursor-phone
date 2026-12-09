@@ -10,6 +10,14 @@ import { SettingsSheet } from "@/components/settings-sheet";
 import type { TranscriptMessage } from "@/lib/chat-record";
 import { forgetThread, loadThreads, peekThreads, prefetchSheets, restoreThread, subscribeThreads, type CachedThread } from "@/lib/sheet-data";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { CursorWordmark } from "@/components/cursor-mark";
@@ -42,6 +50,37 @@ function when(value: string, locale: string) {
   }).format(date);
 }
 
+function formatTokens(value: number) {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (value >= 1_000) return `${Math.round(value / 1_000)}k`;
+  return String(value);
+}
+
+function estimateUsedTokens(messages: { role: string; text?: string }[]) {
+  let chars = 0;
+  for (const message of messages) {
+    if (typeof message.text === "string") chars += message.text.length;
+  }
+  return Math.max(0, Math.ceil(chars / 4));
+}
+
+function ContextTokenBadge() {
+  const { t } = useI18n();
+  const { messages, models, config } = useChatModel();
+  const modelId = config.model || models[0]?.id || "";
+  const selected = models.find((model) => model.id === modelId)?.context ?? null;
+  const fromCatalog = models.find((model) => typeof model.context === "number" && model.context > 0)?.context ?? null;
+  const max = selected && selected > 0 ? selected : fromCatalog && fromCatalog > 0 ? fromCatalog : 200_000;
+  const used = Math.min(max, estimateUsedTokens(messages));
+  return (
+    <span className="ml-auto rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal tabular-nums text-muted-foreground">
+      {t("threads.contextTokens")
+        .replace("{used}", formatTokens(used))
+        .replace("{max}", formatTokens(max))}
+    </span>
+  );
+}
+
 export function ThreadSheet({ onLoggedOut }: { onLoggedOut?: () => void }) {
   const { t, locale } = useI18n();
   const { activeId, busyIds, openThread, createThread, removeThread, models } = useChatModel();
@@ -49,6 +88,8 @@ export function ThreadSheet({ onLoggedOut }: { onLoggedOut?: () => void }) {
   const [threads, setThreads] = useState<CachedThread[]>(() => peekThreads());
   const [pending, setPending] = useState(false);
   const [loading, setLoading] = useState(!peekThreads().length);
+  const [deleteTarget, setDeleteTarget] = useState<CachedThread | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => subscribeThreads(setThreads), []);
 
@@ -95,22 +136,28 @@ export function ThreadSheet({ onLoggedOut }: { onLoggedOut?: () => void }) {
     }
   }
 
-  async function remove(thread: CachedThread) {
-    if (!window.confirm(t("threads.deleteConfirm"))) return;
+  async function confirmDelete() {
+    const thread = deleteTarget;
+    if (!thread) return;
+    setDeleting(true);
     const wasActive = thread.id === activeId;
     forgetThread(thread.id);
     try {
       await removeThread(thread.id);
       void loadThreads(true).catch(() => undefined);
       if (wasActive) setOpen(false);
+      setDeleteTarget(null);
     } catch (error) {
       restoreThread(thread.id);
       void loadThreads(true).catch(() => undefined);
       toast.error(error instanceof Error ? error.message : t("threads.errorDelete"));
+    } finally {
+      setDeleting(false);
     }
   }
 
   return (
+    <>
     <Sheet
       open={open}
       onOpenChange={(next) => {
@@ -133,8 +180,9 @@ export function ThreadSheet({ onLoggedOut }: { onLoggedOut?: () => void }) {
       </SheetTrigger>
       <SheetContent side="left" className="flex w-[86%] flex-col gap-0 p-0 sm:max-w-sm">
         <SheetHeader className="border-b pr-12">
-          <SheetTitle className="text-base font-semibold tracking-tight">
+          <SheetTitle className="flex w-full items-center gap-2 text-base font-semibold tracking-tight">
             <CursorWordmark markClassName="size-5 shrink-0" />
+            <ContextTokenBadge />
           </SheetTitle>
           <SheetDescription className="sr-only">{t("nav.threads")}</SheetDescription>
         </SheetHeader>
@@ -177,7 +225,7 @@ export function ThreadSheet({ onLoggedOut }: { onLoggedOut?: () => void }) {
                     variant="ghost"
                     size="icon"
                     className="size-10 shrink-0 rounded-xl"
-                    onClick={() => void remove(thread)}
+                    onClick={() => setDeleteTarget(thread)}
                   >
                     <Trash2Icon />
                     <span className="sr-only">{t("threads.delete")}</span>
@@ -198,5 +246,38 @@ export function ThreadSheet({ onLoggedOut }: { onLoggedOut?: () => void }) {
         </div>
       </SheetContent>
     </Sheet>
+    <Dialog
+      open={Boolean(deleteTarget)}
+      onOpenChange={(next) => {
+        if (!next && !deleting) setDeleteTarget(null);
+      }}
+    >
+      <DialogContent showCloseButton={false} className="max-w-sm">
+        <DialogHeader>
+          <DialogTitle>{t("threads.deleteTitle")}</DialogTitle>
+          <DialogDescription>{t("threads.deleteConfirm")}</DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="ghost"
+            disabled={deleting}
+            onClick={() => setDeleteTarget(null)}
+          >
+            {t("threads.deleteCancel")}
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            disabled={deleting}
+            onClick={() => void confirmDelete()}
+          >
+            {deleting ? <Spinner className="size-4" /> : null}
+            {t("threads.delete")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    </>
   );
 }

@@ -11,10 +11,11 @@ export type TranscriptStep = {
 export type TranscriptPart =
   | { id: string; kind: "thought"; text: string }
   | { id: string; kind: "tools"; steps: TranscriptStep[] }
-  | { id: string; kind: "text"; text: string };
+  | { id: string; kind: "text"; text: string }
+  | { id: string; kind: "notice"; text: string; tone?: "summary" };
 
 export type TranscriptMessage =
-  | { role: "user"; text: string }
+  | { role: "user"; text: string; images?: string[]; files?: string[] }
   | {
       role: "assistant";
       text: string;
@@ -22,6 +23,8 @@ export type TranscriptMessage =
       steps: TranscriptStep[];
       parts?: TranscriptPart[];
       turnId?: string;
+      startedAt?: number;
+      endedAt?: number;
     };
 
 export type SessionCommand = {

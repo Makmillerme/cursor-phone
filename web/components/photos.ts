@@ -17,8 +17,18 @@ export async function preparePhoto(file: File): Promise<PreparedPhoto> {
 }
 
 export async function prepareAttachment(file: File): Promise<PreparedPhoto> {
-  const raster =
+  let raster =
     file.type.startsWith("image/") && file.type !== "image/svg+xml" && file.type !== "image/svg";
+  // Android gallery often omits MIME — probe with createImageBitmap.
+  if (!raster && !file.type) {
+    try {
+      const bitmap = await createImageBitmap(file);
+      bitmap.close();
+      raster = true;
+    } catch {
+      /* not a decodeable image */
+    }
+  }
   if (raster) {
     try {
       return await compressImage(file);
@@ -29,7 +39,10 @@ export async function prepareAttachment(file: File): Promise<PreparedPhoto> {
   if (file.size === 0) throw new Error("Порожній файл");
   if (file.size > MAX_FILE_BYTES) throw new Error("Файл завеликий");
   const data = await blobToBase64(file);
-  const mimeType = file.type || mimeFromName(file.name) || "application/octet-stream";
+  const mimeType =
+    file.type ||
+    mimeFromName(file.name) ||
+    (raster ? "image/jpeg" : "application/octet-stream");
   const preview = raster || mimeType.startsWith("image/");
   return {
     id: crypto.randomUUID(),

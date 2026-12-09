@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Rebuild Cursor Mobile HOST GUI (Ubuntu / lasting shell).
+# Modes:
+#   promote-cursor [delay]           — stop → build → start (lasting sessions)
+#   promote-cursor --build-only      — only npm run build (Termux starts web via --detach)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+START="$ROOT/bin/start"
+STOP="$ROOT/bin/stop"
+WEB_DIR="$ROOT/web"
+URL="http://127.0.0.1:3000"
+
+usage() {
+  cat <<'EOF'
+Usage: promote-cursor [delay_seconds]
+       promote-cursor --build-only
+
+  1) stop cursor
+  2) npm run build
+  3) start cursor  (skipped with --build-only)
+  4) print Готово
+
+From bare Termux use `promote-cursor` — wrapper starts web with
+proot --detach so the server survives after login exits.
+EOF
+}
+
+BUILD_ONLY=0
+DELAY=2
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help|help) usage; exit 0 ;;
+    --build-only) BUILD_ONLY=1 ;;
+    *)
+      if [[ "$arg" =~ ^[0-9]+$ ]]; then
+        DELAY=$arg
+      else
+        usage >&2
+        exit 2
+      fi
+      ;;
+  esac
+done
+
+if [[ "$BUILD_ONLY" -eq 0 ]]; then
+  echo "[promote-cursor] 1/3 stop cursor..."
+  "$START" cursor dev stop >/dev/null 2>&1 || true
+  "$STOP" cursor || true
+  if [[ "$DELAY" -gt 0 ]]; then
+    echo "[promote-cursor] пауза ${DELAY}s..."
+    sleep "$DELAY"
+  fi
+else
+  echo "[promote-cursor] 1/3 stop уже зробив Termux — лише build."
+fi
+
+echo "[promote-cursor] 2/3 rebuild (npm run build)..."
+(
+  cd "$WEB_DIR"
+  # Next 16 + Tailwind v4 need this loader; empty/partial node_modules breaks promote.
+  if [[ ! -f node_modules/@tailwindcss/turbopack/package.json || ! -f node_modules/tailwindcss/package.json ]]; then
+    echo "[promote-cursor] відсутні Tailwind deps — npm install..."
+    NPM_CONFIG_CACHE=/root/.npm-cache npm install --no-fund --no-audit
+  fi
+  NPM_CONFIG_CACHE=/root/.npm-cache npm run build
+) || {
+  echo "[promote-cursor] FAIL: build. Cursor Mobile не запущено." >&2
+  exit 1
+}
+
+if [[ "$BUILD_ONLY" -eq 1 ]]; then
+  echo "[promote-cursor] build OK (start зробить Termux --detach)."
+  exit 0
+fi
+
+echo "[promote-cursor] 3/3 start cursor..."
+"$START" cursor || {
+  echo "[promote-cursor] FAIL: не вдалося стартувати після build." >&2
+  exit 1
+}
+
+echo
+echo "=========================================="
+echo "  Готово. Cursor Mobile: $URL"
+echo "=========================================="
+"$START" cursor status || true

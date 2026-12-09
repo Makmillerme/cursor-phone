@@ -2,7 +2,9 @@
 # Dispatcher inside Ubuntu. Bare Termux calls this through proot-distro.
 set -euo pipefail
 
+ROOT=/root/cursormobile
 GROK=/root/.local/bin/grok
+AGENT=/root/.local/bin/agent
 SERENA=/root/.local/bin/serena
 NODE=/usr/bin/node
 SEQUENTIAL=/usr/local/bin/mcp-server-sequential-thinking
@@ -10,31 +12,49 @@ WAKE_LOCK=/data/data/com.termux/files/usr/bin/termux-wake-lock
 WAKE_UNLOCK=/data/data/com.termux/files/usr/bin/termux-wake-unlock
 OPEN_URL=/data/data/com.termux/files/usr/bin/termux-open-url
 
-STATE=/root/.cursor-phone
+STATE=/root/.cursor-mobile
 PID_FILE=$STATE/serve.pid
 LOG_FILE=$STATE/serve.log
 SECRET_FILE=$STATE/secret
 URL_FILE=$STATE/url
 BIND_HOST=127.0.0.1
 BIND_PORT=2419
-WEB_DIR=/root/cursor-phone/web
+WEB_DIR=$ROOT/web
 WEB_PORT=3000
 WEB_PID_FILE=$STATE/web.pid
 WEB_LOG=$STATE/web.log
+DEV_STATE=/root/.cursor-mobile-dev
+DEV_PORT="${CURSOR_MOBILE_DEV_PORT:-3001}"
+DEV_PID_FILE=$DEV_STATE/dev.pid
+DEV_LOG=$DEV_STATE/dev.log
+DEV_URL_FILE=$DEV_STATE/url
+PROJECT_APP=/root/Project/cursormobile
+
+export CURSOR_MOBILE_ROOT=$ROOT
+export CURSOR_MOBILE_WEB=$WEB_DIR
+export CURSOR_MOBILE_STATE=$STATE
+export CURSOR_AGENT_BIN=$AGENT
+export PATH="/root/.local/bin:/usr/bin:$PATH"
 
 usage() {
   cat <<'EOF'
 Команди з голого Termux (вони самі заходять в Ubuntu):
 
-  start cursor              відкрити чат у браузері телефону
-  start cursor tui          чат у цьому терміналі
-  start cursor stop         зупинити сторінку і сервер
-  start cursor status       стан сторінки і сервера
+  start cursor              відкрити Cursor Mobile у браузері телефону
+  start cursor tui          чат у цьому терміналі (agent / grok CLI)
+  start cursor status       стан host (:3000), serve і dev (:3001)
+  start cursor dev          next dev preview на :3001 (окремий state)
+  start cursor dev stop     зупинити лише dev preview
+  start cursor promote      npm run build + рестарт GUI (:3000) + відкрити Cursor Mobile
+  stop cursor               зупинити сторінку і сервер
   start serena              сервер Serena (stdio, термінал зайнятий)
   start sequential          сервер sequential-thinking (stdio)
 
-Те саме коротше: start-cursor, start-serena, start-sequential.
-Логін лежить в Ubuntu і переживає закриття. Стирає його лише grok logout.
+Те саме коротше: start-cursor, stop-cursor, start-serena, start-sequential.
+Promote = web-only bounce (Termux/proot/agent serve лишаються живі).
+Логін CLI лежить в Ubuntu (~/.grok/auth.json) і переживає закриття.
+
+Workspace для self-dev: /root/Project/cursormobile (bind на app sources).
 EOF
 }
 
@@ -94,6 +114,7 @@ web_pid() {
 }
 
 start_web() {
+  ensure_project_app_bind || true
   local pid=""
   pid=$(web_pid || true)
   if [[ -n $pid ]]; then
@@ -107,6 +128,7 @@ start_web() {
   ensure_state
   (
     cd "$WEB_DIR" || exit 1
+    export CURSOR_MOBILE_ROOT CURSOR_MOBILE_WEB CURSOR_MOBILE_STATE CURSOR_AGENT_BIN
     nohup "$WEB_DIR/node_modules/.bin/next" start --hostname "$BIND_HOST" --port "$WEB_PORT" >>"$WEB_LOG" 2>&1 &
     echo $! >"$WEB_PID_FILE"
   )
@@ -151,26 +173,169 @@ wake_unlock() {
   "$WAKE_UNLOCK" >/dev/null 2>&1 || true
 }
 
+dev_pid() {
+  [[ -f $DEV_PID_FILE ]] || return 1
+  local pid
+  pid=$(cat "$DEV_PID_FILE" 2>/dev/null || true)
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  [[ $pid -gt 1 ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  local args
+  args=$(ps -p "$pid" -o args= 2>/dev/null || true)
+  [[ $args == *next* ]] || return 1
+  echo "$pid"
+}
+
+ensure_dev_state() {
+  mkdir -p "$DEV_STATE"
+  chmod 700 "$DEV_STATE"
+}
+
+ensure_project_app_bind() {
+  mkdir -p "$PROJECT_APP"
+  if mountpoint -q "$PROJECT_APP" 2>/dev/null; then
+    return 0
+  fi
+  # After Termux/proot restart bind is gone; empty PROJECT_APP breaks active workspace.
+  if ! mount --bind "$ROOT" "$PROJECT_APP" 2>/dev/null; then
+    echo "Не вдалося bind $ROOT -> $PROJECT_APP" >&2
+    return 1
+  fi
+  if ! mountpoint -q "$PROJECT_APP" 2>/dev/null; then
+    echo "Bind $PROJECT_APP не активний" >&2
+    return 1
+  fi
+  return 0
+}
+
+stop_dev() {
+  local pid=""
+  pid=$(dev_pid || true)
+  if [[ -z $pid ]]; then
+    rm -f "$DEV_PID_FILE"
+    return 0
+  fi
+  kill "$pid" 2>/dev/null || true
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$DEV_PID_FILE"
+}
+
+cmd_dev() {
+  local mode=${1:-start}
+  case $mode in
+    stop)
+      stop_dev
+      echo "Dev preview зупинено."
+      return 0
+      ;;
+    start | "")
+      ;;
+    *)
+      echo "Використання: start cursor dev [stop]" >&2
+      return 1
+      ;;
+  esac
+  ensure_project_app_bind
+  ensure_dev_state
+  local pid=""
+  pid=$(dev_pid || true)
+  if [[ -n $pid ]]; then
+    printf 'http://%s:%s\n' "$BIND_HOST" "$DEV_PORT" >"$DEV_URL_FILE"
+    echo "Dev уже працює, pid $pid, http://$BIND_HOST:$DEV_PORT"
+    echo "Workspace: $PROJECT_APP"
+    return 0
+  fi
+  if port_open "$BIND_HOST" "$DEV_PORT"; then
+    echo "Порт $DEV_PORT зайнятий іншим процесом." >&2
+    return 1
+  fi
+  (
+    cd "$WEB_DIR" || exit 1
+    export CURSOR_MOBILE_ROOT="$ROOT"
+    export CURSOR_MOBILE_WEB="$WEB_DIR"
+    export CURSOR_MOBILE_STATE="$DEV_STATE"
+    export CURSOR_PHONE_STATE="$DEV_STATE"
+    export CURSOR_AGENT_BIN
+    export NPM_CONFIG_CACHE=/root/.npm-cache
+    nohup "$WEB_DIR/node_modules/.bin/next" dev --hostname "$BIND_HOST" --port "$DEV_PORT" >>"$DEV_LOG" 2>&1 &
+    echo $! >"$DEV_PID_FILE"
+  )
+  local i
+  for i in $(seq 1 40); do
+    if port_open "$BIND_HOST" "$DEV_PORT"; then
+      printf 'http://%s:%s\n' "$BIND_HOST" "$DEV_PORT" >"$DEV_URL_FILE"
+      echo "Dev preview: http://$BIND_HOST:$DEV_PORT"
+      echo "Workspace: $PROJECT_APP"
+      echo "Лог: $DEV_LOG"
+      return 0
+    fi
+    sleep 0.3
+  done
+  echo "Dev не піднявся. Журнал: $DEV_LOG" >&2
+  return 1
+}
+
+cmd_promote() {
+  ensure_project_app_bind
+  echo "Promote: збираю основне GUI..."
+  (cd "$WEB_DIR" && NPM_CONFIG_CACHE=/root/.npm-cache npm run build) || {
+    echo "Build failed — host :$WEB_PORT не чіпаю." >&2
+    return 1
+  }
+  echo "Build OK — рестартую web (:$WEB_PORT) і знову відкриваю Cursor Mobile..."
+  stop_web
+  # force fresh start even if stale pid leftovers
+  rm -f "$WEB_PID_FILE"
+  start_web || {
+    echo "Не вдалося підняти host web після build." >&2
+    return 1
+  }
+  # Relaunch Cursor Mobile in the phone browser (same as `start cursor`).
+  open_page || true
+  echo "Promote готово: http://$BIND_HOST:$WEB_PORT"
+  cmd_status
+}
+
 cmd_status() {
   local pid=""
   pid=$(web_pid || true)
   if [[ -n $pid ]]; then
-    echo "Сторінка працює, pid $pid, http://$BIND_HOST:$WEB_PORT"
+    echo "Сторінка (host) працює, pid $pid, http://$BIND_HOST:$WEB_PORT"
   elif port_open "$BIND_HOST" "$WEB_PORT"; then
     echo "Порт $WEB_PORT зайнятий, але це не наша сторінка."
   else
-    echo "Сторінка зупинена."
+    echo "Сторінка (host) зупинена."
+  fi
+  pid=$(dev_pid || true)
+  if [[ -n $pid ]]; then
+    echo "Dev preview працює, pid $pid, http://$BIND_HOST:$DEV_PORT"
+  elif port_open "$BIND_HOST" "$DEV_PORT"; then
+    echo "Порт $DEV_PORT зайнятий, але це не наш dev."
+  else
+    echo "Dev preview зупинений."
+  fi
+  if mountpoint -q "$PROJECT_APP" 2>/dev/null; then
+    echo "App workspace bind: $PROJECT_APP -> $ROOT"
+  else
+    echo "App workspace bind відсутній: $PROJECT_APP"
   fi
   pid=$(server_pid || true)
   if [[ -n $pid ]]; then
-    echo "Сервер працює, pid $pid, $BIND_HOST:$BIND_PORT"
+    echo "Agent serve (:$BIND_PORT) працює, pid $pid"
     return 0
   fi
   if port_open "$BIND_HOST" "$BIND_PORT"; then
     echo "Порт $BIND_PORT зайнятий, але це не наш збережений процес."
     return 0
   fi
-  echo "Сервер зупинений."
+  echo "Agent serve (:$BIND_PORT) зупинений (це нормально для GUI)."
   return 0
 }
 
@@ -234,6 +399,7 @@ cmd_server() {
 }
 
 run_web_foreground() {
+  ensure_project_app_bind || true
   ensure_state
   if [[ ! -f $WEB_DIR/.next/BUILD_ID ]]; then
     echo "Збираю сторінку..."
@@ -241,6 +407,7 @@ run_web_foreground() {
   fi
   printf 'http://%s:%s\n' "$BIND_HOST" "$WEB_PORT" >"$URL_FILE"
   cd "$WEB_DIR"
+  export CURSOR_MOBILE_ROOT CURSOR_MOBILE_WEB CURSOR_MOBILE_STATE CURSOR_AGENT_BIN
   exec >>"$WEB_LOG" 2>&1
   echo "---- $(date -Is) web ----"
   echo $$ >"$WEB_PID_FILE"
@@ -248,6 +415,7 @@ run_web_foreground() {
 }
 
 open_page() {
+  ensure_project_app_bind || true
   start_web || return 1
   local url
   url=$(head -n 1 "$URL_FILE")
@@ -264,7 +432,7 @@ cmd_cursor() {
       open_page
       ;;
     tui)
-      exec "$GROK" -c
+      exec "$AGENT" -c
       ;;
     web)
       run_web_foreground
@@ -278,6 +446,13 @@ cmd_cursor() {
       ;;
     status)
       cmd_status
+      ;;
+    dev)
+      shift
+      cmd_dev "${1:-start}"
+      ;;
+    promote | rebuild | ship)
+      cmd_promote
       ;;
     *)
       echo "Невідома команда: start cursor $sub" >&2

@@ -1,0 +1,31 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Entry for bare Termux: `stop cursor`. Inside Ubuntu hand off to guest stop.
+set -euo pipefail
+
+PREFIX=/data/data/com.termux/files/usr
+INNER=/root/.local/bin/stop
+PD=$PREFIX/bin/proot-distro
+
+if grep -q PRoot /proc/version 2>/dev/null; then
+  exec "$INNER" "$@"
+fi
+
+cmd=${1:-cursor}
+
+case $cmd in
+  help | -h | --help)
+    exec "$PD" login ubuntu -w /root -- "$INNER" help
+    ;;
+  cursor)
+    set +e
+    "$PD" login ubuntu -w /root -- "$INNER" cursor
+    status=$?
+    "$PREFIX/bin/termux-wake-unlock" >/dev/null 2>&1 || true
+    exit $status
+    ;;
+  *)
+    echo "Невідома команда: stop $cmd" >&2
+    echo "Використання: stop cursor" >&2
+    exit 1
+    ;;
+esac

@@ -277,8 +277,13 @@ function ptyUtf8Env(base: Record<string, string | undefined> = process.env) {
   env.COLORTERM = "truecolor";
   env.PYTHONIOENCODING = "utf-8";
   if (process.platform !== "win32") {
-    env.LANG = env.LANG || "en_US.UTF-8";
-    env.LC_ALL = env.LC_ALL || "en_US.UTF-8";
+    // Only C/POSIX UTF-8 locales ship in this proot image; en_US.UTF-8 warns on bash -l.
+    const raw = (env.LANG || env.LC_ALL || "").toLowerCase();
+    const utf8 = raw === "c.utf-8" || raw === "c.utf8" ? (env.LANG || env.LC_ALL || "C.UTF-8") : "C.UTF-8";
+    env.LANG = utf8;
+    env.LC_ALL = utf8;
+    env.LC_CTYPE = utf8;
+    env.LC_COLLATE = utf8;
   }
   return env;
 }

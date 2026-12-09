@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Delayed promote for Termux (not from HOST GUI chat).
+# Stops DEV preview, waits DELAY seconds, then rebuilds + restarts HOST :3000
+# and re-opens Cursor Mobile in the phone browser.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+START="$ROOT/bin/start"
+DELAY="${1:-10}"
+if ! [[ "$DELAY" =~ ^[0-9]+$ ]]; then
+  echo "Usage: promote-cursor-gui-termux [delay_seconds]" >&2
+  exit 2
+fi
+echo "[promote-termux] stop DEV preview..."
+"$START" cursor dev stop || true
+echo "[promote-termux] waiting ${DELAY}s before rebuild (закрий Browser/DEV UI)..."
+sleep "$DELAY"
+echo "[promote-termux] running promote (build + restart HOST web + reopen Cursor Mobile)..."
+exec "$START" cursor promote

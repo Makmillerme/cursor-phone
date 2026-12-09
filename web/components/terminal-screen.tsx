@@ -11,6 +11,7 @@ import { TerminalKeyBar } from "@/components/terminal-key-bar";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { applyTermMods, EMPTY_TERM_MODS, termModsChanged, type TermMods } from "@/lib/term-keys";
+import { attachTermTouch } from "@/lib/term-touch";
 
 import "@xterm/xterm/css/xterm.css";
 
@@ -41,6 +42,8 @@ export type TermClipboardApi = {
   paste: () => Promise<void>;
   /** Call synchronously from pointerdown so Clipboard API keeps user activation. */
   primePaste: () => void;
+  /** Opt-in soft keyboard — short tap or Kb button. */
+  focus: () => void;
 };
 
 function TermPane({
@@ -86,10 +89,10 @@ function TermPane({
       disableStdin: Boolean(readOnly),
       rightClickSelectsWord: true,
       fontFamily,
-      fontSize: 15,
+      fontSize: 12,
       fontWeight: "400",
       fontWeightBold: "600",
-      lineHeight: 1.4,
+      lineHeight: 1.2,
       letterSpacing: 0,
       smoothScrollDuration: 120,
       overviewRuler: { width: 0.01 },
@@ -106,6 +109,23 @@ function TermPane({
     terminal.open(host);
     fit.fit();
     termRef.current = terminal;
+    const focusInput = () => {
+      if (!activeRef.current || readOnly) return;
+      terminal.options.disableStdin = false;
+      terminal.focus();
+      const area =
+        (host.querySelector("textarea.xterm-helper-textarea") as HTMLTextAreaElement | null) ??
+        (host.querySelector("textarea") as HTMLTextAreaElement | null);
+      if (area) {
+        area.focus({ preventScroll: true });
+      }
+      reveal();
+    };
+    const detachTouch = attachTermTouch(terminal, host, {
+      // Scroll/select for user and agent panes; keyboard only when writable.
+      enabled: () => activeRef.current,
+      onRequestFocus: focusInput,
+    });
     const atBottom = () =>
       terminal.buffer.active.baseY === terminal.buffer.active.viewportY;
     const helper = host.querySelector("textarea");
@@ -183,10 +203,14 @@ function TermPane({
     };
     resize();
     fitRef.current = resize;
+    // Flex layout often settles after first paint — re-fit so cells are not giant.
+    const refit = () => {
+      if (termRef.current === terminal) resize();
+    };
+    requestAnimationFrame(() => requestAnimationFrame(refit));
+    window.setTimeout(refit, 120);
     if (document.fonts) {
-      void document.fonts.ready.then(() => {
-        if (termRef.current === terminal) resize();
-      });
+      void document.fonts.ready.then(refit);
     }
     const observer = new ResizeObserver(resize);
     observer.observe(host);
@@ -286,6 +310,9 @@ function TermPane({
           window.setTimeout(() => finish(null), 120);
         });
       clipboardRef.current = {
+        focus: () => {
+          focusInput();
+        },
         primePaste: () => {
           if (!navigator.clipboard?.readText) {
             primedRead = Promise.resolve(null);
@@ -371,6 +398,7 @@ function TermPane({
       if (inputTimer) clearTimeout(inputTimer);
       if (inputBuf && activeRef.current) sendInput(inputBuf);
       inputBuf = "";
+      detachTouch();
       if (injectRef) injectRef.current = null;
       if (clipboardRef) clipboardRef.current = null;
       helper?.removeEventListener("focus", reveal);
@@ -393,15 +421,17 @@ function TermPane({
     }
     if (!readOnly) terminal.options.disableStdin = false;
     fitRef.current?.();
-    if (!readOnly) terminal.focus();
+    // Soft keyboard is opt-in: short tap or Kb — do not focus on tab activate.
   }, [active, readOnly]);
 
   return (
     <div
       ref={hostRef}
-      className="min-h-0 w-full flex-1 overflow-hidden overscroll-none"
-      onPointerDown={() => {
+      className="min-h-0 w-full flex-1 overflow-hidden overscroll-none touch-none"
+      onPointerDown={(event) => {
         if (!active || readOnly) return;
+        // Touch focus is short-tap via attachTermTouch; mouse still focuses on click.
+        if (event.pointerType === "touch") return;
         termRef.current?.focus();
       }}
     />
@@ -457,6 +487,7 @@ function UserTermPane({ id, active }: { id: string; active: boolean }) {
           onCopy={() => void clipboardRef.current?.copy()}
           onPaste={() => void clipboardRef.current?.paste()}
           onPastePrime={() => clipboardRef.current?.primePaste()}
+          onKeyboard={() => clipboardRef.current?.focus()}
         />
       ) : null}
     </>
@@ -618,7 +649,7 @@ export function TerminalScreen({ visible = true }: { visible?: boolean }) {
 
   return (
     <div data-terminal className="terminal-screen flex min-h-0 flex-1 flex-col bg-background">
-      <div className="relative z-20 flex items-center gap-1 overflow-x-auto border-b border-border px-2 py-1.5">
+      <div data-h-scroll className="relative z-20 flex min-w-0 items-center gap-1 overflow-x-auto overscroll-x-contain touch-pan-x border-b border-border px-2 py-1.5 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {ordered.map((tab) => (
           <div
             key={tab.id}
@@ -660,7 +691,7 @@ export function TerminalScreen({ visible = true }: { visible?: boolean }) {
           <span className="sr-only">{t("term.new")}</span>
         </Button>
       </div>
-      <div className="relative z-0 min-h-0 flex-1 bg-background">
+      <div className="relative z-0 flex min-h-0 flex-1 flex-col bg-background">
         {!hydrated ? (
           <div className="flex min-h-0 flex-1 items-center justify-center py-16">
             <Spinner />

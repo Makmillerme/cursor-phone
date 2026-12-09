@@ -11,7 +11,7 @@ export async function POST(request: Request) {
 
   try {
     if (body.mode === "warm") {
-      void warmHost();
+      await warmHost();
       return Response.json({ ok: true });
     }
     if (body.mode === "new") {

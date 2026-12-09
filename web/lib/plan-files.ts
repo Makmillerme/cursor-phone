@@ -1,10 +1,17 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { requireWorkspace } from "@/lib/runtime-config";
+import {
+  isPlanMarkdownPath,
+  parsePlanMarkdown,
+  type ParsedPlanFile,
+  type PlanTodoInput,
+} from "@/lib/plan-parse";
+import { cursorHome, requireWorkspace } from "@/lib/runtime-config";
 
-export type PlanTodoInput = { id: string; content: string; status: string };
+export type { ParsedPlanFile, PlanTodoInput } from "@/lib/plan-parse";
+export { extractPlanPathFromText, isPlanMarkdownPath, parsePlanMarkdown } from "@/lib/plan-parse";
 
 function slugify(value: string) {
   const slug = value
@@ -14,6 +21,51 @@ function slugify(value: string) {
     .replace(/^-+|-+$/g, "")
     .slice(0, 48);
   return slug || "plan";
+}
+
+/** CLI CreatePlan output lives under ~/.cursor/plans (CURSOR_HOME/plans). */
+export function cursorPlansDir() {
+  return path.resolve(path.join(cursorHome(), "plans"));
+}
+
+/** Resolve a path that is allowed for plan files (workspace .cursor/plans or CURSOR_HOME/plans). */
+export function resolveAllowedPlanPath(input: string): { absolute: string; openPath: string } | null {
+  const cleaned = input.replaceAll("\0", "").replaceAll("\\", "/").trim();
+  if (!cleaned || !isPlanMarkdownPath(cleaned)) return null;
+  const absolute = path.resolve(cleaned);
+  const plansRoot = cursorPlansDir();
+  if (absolute === plansRoot || absolute.startsWith(`${plansRoot}${path.sep}`)) {
+    return { absolute, openPath: absolute };
+  }
+  try {
+    const workspace = requireWorkspace();
+    const wsPlans = path.resolve(workspace, ".cursor", "plans");
+    if (absolute === wsPlans || absolute.startsWith(`${wsPlans}${path.sep}`)) {
+      const relative = path.relative(workspace, absolute).split(path.sep).join("/");
+      return { absolute, openPath: relative };
+    }
+    const asRel = path.resolve(workspace, cleaned.replace(/^\/+/, ""));
+    if (asRel === wsPlans || asRel.startsWith(`${wsPlans}${path.sep}`)) {
+      const relative = path.relative(workspace, asRel).split(path.sep).join("/");
+      return { absolute: asRel, openPath: relative };
+    }
+  } catch {
+    /* no workspace */
+  }
+  return null;
+}
+
+export function readPlanFileFromDisk(
+  input: string,
+): (ParsedPlanFile & { absolute: string; openPath: string }) | null {
+  const resolved = resolveAllowedPlanPath(input);
+  if (!resolved) return null;
+  try {
+    const raw = readFileSync(resolved.absolute, "utf8");
+    return { ...parsePlanMarkdown(raw), absolute: resolved.absolute, openPath: resolved.openPath };
+  } catch {
+    return null;
+  }
 }
 
 export function saveWorkspacePlan(input: {
@@ -47,5 +99,6 @@ export function saveWorkspacePlan(input: {
     "",
   ].join("\n");
   writeFileSync(file, body, "utf8");
-  return { path: file, planUri: pathToFileURL(file).href };
+  const relative = path.relative(workspace, file).split(path.sep).join("/");
+  return { path: file, relative, planUri: pathToFileURL(file).href };
 }

@@ -45,6 +45,13 @@ export async function pickFolderNative(start?: string) {
     }
   }
 
+  // Android / headless Linux (Termux proot) have no GUI folder dialog.
+  if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+    throw new Error(
+      "На цій системі немає GUI-діалогу папок (Android/Termux). Обери папку у вбудованому файловому браузері додатку.",
+    );
+  }
+
   try {
     const { stdout } = await execFileAsync(
       "zenity",
@@ -61,7 +68,9 @@ export async function pickFolderNative(start?: string) {
       );
       return stdout.trim() || null;
     } catch {
-      throw new Error("Немає системного діалогу вибору папки. Вкажи шлях вручну.");
+      throw new Error(
+        "Немає системного діалогу вибору папки (zenity/kdialog). Обери папку у вбудованому браузері додатку.",
+      );
     }
   }
 }

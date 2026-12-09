@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { imageMime, isImagePath } from "@/lib/file-kinds";
 import { listRemoteDirectory, mutateRemote, readRemoteFile, readRemoteMedia, writeRemoteTextAbsolute } from "@/lib/remote-fs";
+import { resolveAllowedPlanPath } from "@/lib/plan-files";
 import { requireWorkspace } from "@/lib/runtime-config";
 import { getWorkspaceTarget, requireWorkspaceTarget } from "@/lib/workspace-target";
 
@@ -59,8 +60,14 @@ export async function resolveWorkspace(input: string) {
     return { absolute, relative };
   }
 
-  const root = requireWorkspace();
   const cleaned = input.replaceAll("\0", "").replaceAll("\\", "/");
+  const planHit = resolveAllowedPlanPath(cleaned);
+  if (planHit) {
+    const real = await realpath(planHit.absolute).catch(() => planHit.absolute);
+    return { absolute: real, relative: planHit.openPath };
+  }
+
+  const root = requireWorkspace();
   const absolute = path.resolve(root, cleaned.replace(/^\/+/, ""));
   const relative = path.relative(root, absolute);
   if (relative.startsWith("..") || path.isAbsolute(relative)) {

@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import type { TranscriptMessage } from "@/lib/chat-record";
-import { cursorHome, requireWorkspace } from "@/lib/runtime-config";
+import { agentHostSessionsDir, requireWorkspace } from "@/lib/runtime-config";
 
 type SqliteDb = {
   prepare(sql: string): { all(): { value: unknown }[] };
@@ -17,7 +17,7 @@ function openDatabase(file: string) {
   return new sqlite.DatabaseSync(`file:${file}?mode=ro`, { readOnly: true });
 }
 
-const HOST = path.join(cursorHome(), "chats");
+const HOST = agentHostSessionsDir();
 function historyFile() {
   return path.join(
     os.homedir(),
@@ -68,6 +68,19 @@ function parseAt(text: string, marker: string) {
   }
 }
 
+function cleanUserPrompt(text: string) {
+  const raw = text.trim();
+  if (!raw.startsWith("[Cursor Mobile environment]")) return raw;
+  const parts = raw.split("\n\n");
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const part = parts[i]?.trim() ?? "";
+    if (!part || part.startsWith("[") || part.startsWith("workspace:")) continue;
+    if (part.startsWith("-") && part.includes("workspace:")) continue;
+    return part;
+  }
+  return raw;
+}
+
 function userQueries(id: string): Timed[] {
   let raw = "";
   try {
@@ -86,7 +99,9 @@ function userQueries(id: string): Timed[] {
     }
     if (row.session_id !== id || row.is_bash || !row.prompt?.trim()) continue;
     const at = Date.parse(row.timestamp ?? "");
-    rows.push({ at: Number.isFinite(at) ? at : 0, role: "user", text: row.prompt.trim() });
+    const text = cleanUserPrompt(row.prompt);
+    if (!text) continue;
+    rows.push({ at: Number.isFinite(at) ? at : 0, role: "user", text });
   }
   return rows;
 }
@@ -178,7 +193,16 @@ export function readHostMessages(id: string): TranscriptMessage[] | null {
     cache.set(id, { stamp, messages: [] });
     return null;
   }
-  const merged = [...userQueries(id), ...assistants].sort(
+  let lastAssistantAt = 0;
+  const timedAssistants = assistants.map((item) => {
+    if (item.at > 0) {
+      lastAssistantAt = item.at;
+      return item;
+    }
+    lastAssistantAt += 1;
+    return { ...item, at: lastAssistantAt };
+  });
+  const merged = [...userQueries(id), ...timedAssistants].sort(
     (a, b) => a.at - b.at || (a.role === "user" ? -1 : 1),
   );
   const messages: TranscriptMessage[] = merged.map((item) =>

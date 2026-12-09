@@ -19,6 +19,7 @@ import {
   SheetTrigger,
 } from "@/components/ui/sheet";
 import { SettingsMcp } from "@/components/settings-mcp";
+import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import {
   clearSettingsCache,
@@ -37,45 +38,233 @@ import {
 
 type ModelRow = { id: string; name: string };
 
+type UsagePayload = {
+  plan?: string;
+  usedPercent?: number;
+  resetsAt?: string;
+  period?: string;
+  payAsYouGo?: { mode?: string } | string;
+  status?: string;
+  partialFailure?: string | null;
+};
+
+function paygLabel(value: UsagePayload["payAsYouGo"], t: (key: "settings.usagePaygOn" | "settings.usagePaygOff") => string) {
+  const mode = !value ? "" : typeof value === "string" ? value : value.mode || "";
+  if (mode === "enabled" || mode === "on") return t("settings.usagePaygOn");
+  if (mode === "disabled" || mode === "off" || mode === "unknown" || !mode) return t("settings.usagePaygOff");
+  return mode;
+}
+
+const USAGE_CACHE_KEY = "cursor-mobile:plan-usage-cache";
+
+function readUsageCache(): UsagePayload | null {
+  try {
+    const raw = sessionStorage.getItem(USAGE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as UsagePayload;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (!parsed.plan && typeof parsed.usedPercent !== "number") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeUsageCache(value: UsagePayload) {
+  try {
+    sessionStorage.setItem(USAGE_CACHE_KEY, JSON.stringify(value));
+  } catch {
+    /* ignore */
+  }
+}
+
 function PlanAbout() {
   const { t } = useI18n();
-  const [raw, setRaw] = useState<string>("");
+  const [usage, setUsage] = useState<UsagePayload | null>(() => readUsageCache());
+  const [planFallback, setPlanFallback] = useState("");
+  const [raw, setRaw] = useState("");
+  const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    let cancelled = false;
+  const [loadedOnce, setLoadedOnce] = useState(() => Boolean(readUsageCache()));
+
+  async function loadUsage() {
     setBusy(true);
+    setError("");
+    const ac = new AbortController();
+    const TIMEOUT_MS = 20_000;
+    try {
+      // Promise.race so Android WebView cannot stick forever if AbortController is flaky.
+      const usageRes = await Promise.race([
+        fetch("/api/agent-tools", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "usage" }),
+          signal: ac.signal,
+        }),
+        new Promise<never>((_, reject) => {
+          window.setTimeout(() => {
+            ac.abort();
+            reject(new DOMException("Timeout", "AbortError"));
+          }, TIMEOUT_MS);
+        }),
+      ]);
+      const body = (await usageRes.json()) as {
+        usage?: UsagePayload;
+        raw?: string;
+        error?: string;
+        ok?: boolean;
+      };
+      if (!usageRes.ok) throw new Error(body.error || t("settings.usageFail"));
+      const next = body.usage;
+      if (next && (next.plan || typeof next.usedPercent === "number")) {
+        setUsage(next);
+        writeUsageCache(next);
+        const fail =
+          typeof next.partialFailure === "string" &&
+          next.partialFailure &&
+          next.partialFailure !== "Internal error"
+            ? next.partialFailure
+            : "";
+        setRaw(fail);
+        setError("");
+      } else {
+        setRaw(body.raw || body.error || "");
+        setUsage((current) => current);
+        if (!readUsageCache()) setError(body.error || t("settings.usageFail"));
+      }
+    } catch (err) {
+      const aborted =
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof Error && /timeout|abort/i.test(err.message));
+      const hasCache = Boolean(usage || readUsageCache());
+      if (aborted && hasCache) {
+        // Keep cached Pro+/% visible — do not paint a red timeout over it.
+        setError("");
+      } else {
+        setError(
+          aborted
+            ? t("settings.usageTimeout")
+            : err instanceof Error
+              ? err.message
+              : t("settings.usageFail"),
+        );
+      }
+    } finally {
+      setBusy(false);
+      setLoadedOnce(true);
+    }
+
+    // Soft fill plan name from about — never block the usage UI.
     void fetch("/api/agent-tools", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "about" }),
     })
-      .then(async (response) => {
-        const body = (await response.json()) as { about?: unknown; raw?: string; error?: string };
-        if (cancelled) return;
-        if (body.about) setRaw(JSON.stringify(body.about, null, 2));
-        else setRaw(body.raw || body.error || "");
+      .then(async (aboutRes) => {
+        const aboutBody = (await aboutRes.json().catch(() => ({}))) as {
+          about?: { subscriptionTier?: string };
+        };
+        const tier = aboutBody.about?.subscriptionTier?.trim() || "";
+        if (!tier) return;
+        setPlanFallback(tier);
+        setUsage((current) => {
+          if (!current) return { plan: tier };
+          if (current.plan) return current;
+          const merged = { ...current, plan: tier };
+          writeUsageCache(merged);
+          return merged;
+        });
       })
-      .catch((error) => {
-        if (!cancelled) setRaw(error instanceof Error ? error.message : String(error));
-      })
-      .finally(() => {
-        if (!cancelled) setBusy(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+      .catch(() => undefined);
+  }
+
+  useEffect(() => {
+    void loadUsage();
   }, []);
+
+  const percent = Math.max(0, Math.min(100, Number(usage?.usedPercent ?? 0)));
+  const resetLabel = usage?.resetsAt
+    ? new Date(usage.resetsAt).toLocaleString(undefined, {
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : "—";
+  const showLoading = busy && !usage && !loadedOnce;
+
   return (
-    <div className="flex flex-col gap-3 rounded-xl border p-3">
-      <p className="text-sm">{t("settings.about")}</p>
-      <pre className="max-h-64 overflow-auto rounded-lg bg-muted/40 p-3 font-mono text-[11px] whitespace-pre-wrap">
-        {busy ? "…" : raw || "—"}
-      </pre>
-      <Button asChild>
-        <a href="https://cursor.com/settings" target="_blank" rel="noreferrer">
-          {t("settings.openPlan")}
-        </a>
-      </Button>
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-3 rounded-xl border p-3">
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-sm font-medium">{t("settings.about")}</p>
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            disabled={busy}
+            className="gap-1.5"
+            onClick={() => void loadUsage()}
+          >
+            {busy ? <Spinner className="size-3.5" /> : null}
+            {t("settings.usageRefresh")}
+          </Button>
+        </div>
+        {error ? <p className="text-xs text-destructive">{error}</p> : null}
+        {showLoading ? (
+          <div className="flex items-center gap-2 rounded-lg bg-muted/40 px-3 py-4 text-sm text-muted-foreground">
+            <Spinner className="size-4" />
+            {t("settings.usageLoading")}
+          </div>
+        ) : usage ? (
+          <div className="flex flex-col gap-3">
+            <div className="flex items-baseline justify-between gap-2 text-sm">
+              <span className="text-muted-foreground">{t("settings.usagePlan")}</span>
+              <span className="text-base font-semibold">{usage.plan || planFallback || "—"}</span>
+            </div>
+            {typeof usage.usedPercent === "number" ? (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-baseline justify-between gap-2 text-sm">
+                  <span className="text-muted-foreground">{t("settings.usageUsed")}</span>
+                  <span className="text-lg font-semibold tabular-nums">{percent.toFixed(1)}%</span>
+                </div>
+                <div className="h-2.5 overflow-hidden rounded-full bg-muted">
+                  <div
+                    className="h-full rounded-full bg-sky-500 transition-[width]"
+                    style={{ width: `${percent}%` }}
+                  />
+                </div>
+                {usage.period ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    {t("settings.usagePeriod")}: {usage.period}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+            {usage.resetsAt ? (
+              <div className="flex items-baseline justify-between gap-2 text-xs text-muted-foreground">
+                <span>{t("settings.usageReset")}</span>
+                <span className="text-right">{resetLabel}</span>
+              </div>
+            ) : null}
+            <div className="flex items-baseline justify-between gap-2 text-xs text-muted-foreground">
+              <span>{t("settings.usagePayg")}</span>
+              <span>{paygLabel(usage.payAsYouGo, t)}</span>
+            </div>
+            {raw ? <p className="text-[11px] text-amber-500">{raw}</p> : null}
+          </div>
+        ) : (
+          <pre className="max-h-40 overflow-auto rounded-lg bg-muted/40 p-3 font-mono text-[11px] whitespace-pre-wrap">
+            {raw || "—"}
+          </pre>
+        )}
+        <Button asChild>
+          <a href="https://cursor.com/settings" target="_blank" rel="noreferrer">
+            {t("settings.openPlan")}
+          </a>
+        </Button>
+      </div>
     </div>
   );
 }

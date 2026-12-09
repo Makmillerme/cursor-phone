@@ -23,11 +23,17 @@ export function stateDir() {
   return mobileStateDir();
 }
 
-/** Suggested start path for the workspace picker (env or home). */
+/** Suggested start path for the workspace picker (Project sandbox). */
 export function workspaceSuggestion() {
   const forced = mobileEnv("CURSOR_MOBILE_WORKSPACE", "CURSOR_PHONE_WORKSPACE");
   if (forced) return path.resolve(forced);
-  return homeDir();
+  try {
+    // Lazy require avoided — keep import cycle free via dynamic path.
+    const project = path.resolve(process.platform === "win32" ? path.join(homeDir(), "Project") : "/root/Project");
+    return project;
+  } catch {
+    return homeDir();
+  }
 }
 
 export function getActiveWorkspace(): string | null {
@@ -47,7 +53,7 @@ export function clearActiveWorkspace() {
 export function projectRoot() {
   return (
     mobileEnv("CURSOR_MOBILE_ROOT", "CURSOR_PHONE_ROOT") ??
-    path.resolve(process.cwd(), process.cwd().endsWith(`${path.sep}web`) ? ".." : ".")
+    path.resolve(/*turbopackIgnore: true*/ process.cwd(), process.cwd().endsWith(`${path.sep}web`) ? ".." : ".")
   );
 }
 
@@ -105,7 +111,7 @@ export function agentBin() {
 
 export function agentBinExists() {
   try {
-    return existsSync(agentBin());
+    return existsSync(/*turbopackIgnore: true*/ agentBin());
   } catch {
     return false;
   }
@@ -113,6 +119,15 @@ export function agentBinExists() {
 
 export function cursorHome() {
   return env("CURSOR_HOME") ?? path.join(homeDir(), ".cursor");
+}
+
+/** Grok / agent CLI session store (meta.json + session.sqlite per uuid). */
+export function agentHostSessionsDir() {
+  return env("GROK_AGENT_HOST_SESSIONS") ?? path.join(homeDir(), ".grok", "agent-host", "sessions");
+}
+
+export function grokActiveSessionsFile() {
+  return env("GROK_ACTIVE_SESSIONS") ?? path.join(homeDir(), ".grok", "active_sessions.json");
 }
 
 export function phoneTranscriptsDir() {

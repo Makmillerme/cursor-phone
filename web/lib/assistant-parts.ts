@@ -11,7 +11,8 @@ export type AssistantStep = {
 export type AssistantPart =
   | { id: string; kind: "thought"; text: string }
   | { id: string; kind: "tools"; steps: AssistantStep[] }
-  | { id: string; kind: "text"; text: string };
+  | { id: string; kind: "text"; text: string }
+  | { id: string; kind: "notice"; text: string; tone?: "summary" };
 
 function newId(prefix: string) {
   return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
@@ -50,10 +51,16 @@ export function legacyFromParts(parts: AssistantPart[]) {
 export function appendThought(parts: AssistantPart[], chunk: string): AssistantPart[] {
   if (!chunk) return parts;
   const next = [...parts];
-  const last = next[next.length - 1];
-  if (last?.kind === "thought") {
-    next[next.length - 1] = { ...last, text: (last.text + chunk).slice(-12000) };
-    return next;
+  // Keep one growing thought when only tools/notices sit after it — avoids
+  // Думка / Досліджено · 1 spam between every research tool.
+  for (let index = next.length - 1; index >= 0; index -= 1) {
+    const part = next[index];
+    if (part.kind === "thought") {
+      next[index] = { ...part, text: (part.text + chunk).slice(-12000) };
+      return next;
+    }
+    if (part.kind === "tools" || part.kind === "notice") continue;
+    break;
   }
   next.push({ id: newId("thought"), kind: "thought", text: chunk.slice(-12000) });
   return next;
@@ -69,6 +76,26 @@ export function appendText(parts: AssistantPart[], chunk: string): AssistantPart
   }
   next.push({ id: newId("text"), kind: "text", text: chunk });
   return next;
+}
+
+export function appendNotice(
+  parts: AssistantPart[],
+  text: string,
+  tone: "summary" = "summary",
+): AssistantPart[] {
+  if (!text) return parts;
+  const next = [...parts];
+  const last = next[next.length - 1];
+  if (last?.kind === "notice" && last.tone === tone) {
+    next[next.length - 1] = { ...last, text };
+    return next;
+  }
+  next.push({ id: newId("notice"), kind: "notice", text, tone });
+  return next;
+}
+
+export function looksLikeSummarization(text: string) {
+  return /summariz|compact(ing)?\s+context|стиска(ю|є|ння)\s+контекст|сум(аризац|еризац)/i.test(text);
 }
 
 function isOpenToolStatus(status: string) {

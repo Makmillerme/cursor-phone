@@ -14,6 +14,7 @@ import {
   setSshWorkspace,
   targetLabel,
 } from "@/lib/workspace-target";
+import { assertAllowedWorkspacePath, defaultWorkspaceSuggestion } from "@/lib/workspace-roots";
 
 function resetRuntimeForWorkspace() {
   stopAllSessions();
@@ -27,7 +28,7 @@ export async function GET() {
     workspace: target?.kind === "local" ? target.path : target ? targetLabel(target) : null,
     target,
     label: target ? targetLabel(target) : null,
-    suggestion: workspaceSuggestion(),
+    suggestion: defaultWorkspaceSuggestion() || workspaceSuggestion(),
   });
 }
 
@@ -85,12 +86,12 @@ export async function POST(request: Request) {
     if (!dir) {
       return Response.json({ error: "Вкажи шлях до директорії" }, { status: 400 });
     }
-    const resolved = path.resolve(dir);
-    const info = await stat(resolved);
+    const allowed = await assertAllowedWorkspacePath(dir);
+    const info = await stat(allowed.absolute);
     if (!info.isDirectory()) {
       return Response.json({ error: "Це не директорія" }, { status: 400 });
     }
-    const target = setLocalWorkspace(resolved);
+    const target = setLocalWorkspace(allowed.absolute);
     resetRuntimeForWorkspace();
     recordGuiChange("workspace", `local ${target.path}`);
     return Response.json({

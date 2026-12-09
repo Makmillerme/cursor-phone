@@ -77,7 +77,7 @@ case $cmd in
             sleep 0.4
           done
           if [[ $ready -ne 1 ]]; then
-            echo "Сторінка не піднялась. Журнал: /root/.cursor-phone/web.log" >&2
+            echo "Сторінка не піднялась. Журнал: /root/.cursor-mobile/web.log" >&2
             exit 1
           fi
         fi

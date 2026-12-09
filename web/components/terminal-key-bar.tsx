@@ -104,6 +104,7 @@ export function TerminalKeyBar({
   onCopy,
   onPaste,
   onPastePrime,
+  onKeyboard,
 }: {
   mods: TermMods;
   onModsChange: (next: TermMods) => void;
@@ -111,6 +112,7 @@ export function TerminalKeyBar({
   onCopy?: () => void;
   onPaste?: () => void;
   onPastePrime?: () => void;
+  onKeyboard?: () => void;
 }) {
   const { t } = useI18n();
   const [page, setPage] = useState(0);
@@ -119,6 +121,19 @@ export function TerminalKeyBar({
 
   function sendKey(id: TermKeyId) {
     onSend(TERM_KEY_SEQ[id]);
+    // Arrow/nav CSI often drops Android soft keyboard — refocus xterm input.
+    if (
+      id === "up" ||
+      id === "down" ||
+      id === "left" ||
+      id === "right" ||
+      id === "home" ||
+      id === "end" ||
+      id === "pgup" ||
+      id === "pgdn"
+    ) {
+      queueMicrotask(() => onKeyboard?.());
+    }
   }
 
   function go(next: number) {
@@ -127,7 +142,7 @@ export function TerminalKeyBar({
 
   return (
     <div
-      className="term-keys flex shrink-0 flex-col gap-1 border-t bg-background px-2 py-1.5 pb-[max(0.35rem,env(safe-area-inset-bottom))]"
+      className="term-keys flex shrink-0 flex-col gap-1 border-t bg-background px-2 pb-1.5 pt-1.5"
       onPointerDown={(event) => {
         if (event.target instanceof Element && event.target.closest("[data-term-clipboard]")) return;
         keepKeyboard(event);
@@ -203,6 +218,12 @@ export function TerminalKeyBar({
                   keepFocus={false}
                   onPointerDownExtra={() => onPastePrime?.()}
                   onClick={() => onPaste?.()}
+                />
+                <KeyButton
+                  ariaLabel={t("term.keys.keyboard")}
+                  label="Kb"
+                  keepFocus={false}
+                  onClick={() => onKeyboard?.()}
                 />
               </KeyRow>
               <KeyRow>

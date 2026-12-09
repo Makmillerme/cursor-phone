@@ -23,6 +23,51 @@ export async function POST(request: Request) {
         return Response.json({ ok: true, raw: text });
       }
     }
+    if (action === "usage") {
+      // Prefer workspace cwd, but usage should still work without a project.
+      let cwd: string;
+      try {
+        cwd = requireWorkspace();
+      } catch {
+        cwd = process.cwd();
+      }
+      const result = await runAgent(["usage", "--json"], {
+        cwd,
+        timeoutMs: 18_000,
+      });
+      const stdout = (result.stdout || "").trim();
+      const stderr = (result.stderr || "").trim();
+      const blob = stdout || stderr;
+      const jsonMatch = blob.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        try {
+          const usage = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
+          const hasPercent = typeof usage.usedPercent === "number";
+          const hasPlan = typeof usage.plan === "string" && usage.plan.length > 0;
+          // CLI often sets partialFailure even when monthly % loaded fine.
+          if ((hasPercent || hasPlan) && usage.partialFailure === "Internal error") {
+            usage.partialFailure = null;
+          }
+          const payg = usage.payAsYouGo;
+          if (payg && typeof payg === "object" && !Array.isArray(payg)) {
+            const row = payg as { mode?: unknown };
+            if (row.mode === "unknown" || row.mode == null) row.mode = "disabled";
+          }
+          return Response.json({
+            ok: true,
+            usage,
+            warning: stderr && !hasPercent ? stderr : undefined,
+          });
+        } catch {
+          /* fall through */
+        }
+      }
+      return Response.json({
+        ok: result.code === 0,
+        raw: blob || "agent usage returned empty output",
+        error: result.code === 0 ? undefined : "agent usage failed",
+      });
+    }
     if (action === "sandbox") {
       const enabled = Boolean(body.enabled);
       const result = await runAgent(["sandbox", enabled ? "enable" : "disable"], {

@@ -22,6 +22,9 @@ def main() -> None:
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
         os.environ["COLORTERM"] = "truecolor"
+        # Only C/POSIX UTF-8 locales exist here; force C.UTF-8 to silence bash setlocale warnings.
+        for key in ("LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE"):
+            os.environ[key] = "C.UTF-8"
         home = os.environ.get("CURSOR_MOBILE_WORKSPACE") or os.environ.get("CURSOR_PHONE_WORKSPACE") or os.environ.get("HOME") or "/"
         try:
             os.chdir(home)

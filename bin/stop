@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Stop Cursor Mobile (Ubuntu dispatcher). Bare Termux uses stop-termux.
+set -euo pipefail
+
+START=/root/.local/bin/start
+
+usage() {
+  cat <<'EOF'
+Команди:
+
+  stop cursor              зупинити Cursor Mobile (сторінка і сервер)
+
+Те саме коротше: stop-cursor.
+EOF
+}
+
+main() {
+  local cmd=${1:-help}
+  if [[ $# -gt 0 ]]; then
+    shift
+  fi
+  case $cmd in
+    help | -h | --help)
+      usage
+      ;;
+    cursor)
+      exec "$START" cursor stop "$@"
+      ;;
+    *)
+      echo "Невідома команда: stop $cmd" >&2
+      usage >&2
+      return 1
+      ;;
+  esac
+}
+
+main "$@"

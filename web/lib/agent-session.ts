@@ -24,7 +24,7 @@ import {
   sessionParams,
 } from "@/lib/acp-host";
 import { readRemoteTextAbsolute, writeRemoteTextAbsolute } from "@/lib/remote-fs";
-import { cursorHome, requireWorkspace } from "@/lib/runtime-config";
+import { grokActiveSessionsFile, requireWorkspace } from "@/lib/runtime-config";
 import { snapshotTurnPaths } from "@/lib/turn-checkpoints";
 import { mcpRosterText } from "@/lib/cursor-mcp-config";
 import { guiChangeContext } from "@/lib/phone-change-log";
@@ -146,8 +146,22 @@ function withVirtualModes(modes: SessionMode[]): SessionMode[] {
   for (const mode of FALLBACK_MODES) {
     if (!result.some((item) => item.id === mode.id)) result.push({ ...mode });
   }
+  // Drop unknown ACP ids that are just duplicate Agent labels (same name, not in FALLBACK).
+  const known = new Set(FALLBACK_MODES.map((mode) => mode.id));
+  const cleaned = result.filter((mode, index, all) => {
+    if (known.has(mode.id)) return true;
+    const name = (mode.name || "").trim().toLowerCase();
+    if (!name) return true;
+    const conflict = all.some(
+      (other, otherIndex) =>
+        otherIndex !== index &&
+        known.has(other.id) &&
+        (other.name || other.id).trim().toLowerCase() === name,
+    );
+    return !conflict;
+  });
   const order = FALLBACK_MODES.map((mode) => mode.id);
-  return result.sort((a, b) => {
+  return cleaned.sort((a, b) => {
     const left = order.indexOf(a.id);
     const right = order.indexOf(b.id);
     return (left === -1 ? 99 : left) - (right === -1 ? 99 : right);
@@ -155,7 +169,7 @@ function withVirtualModes(modes: SessionMode[]): SessionMode[] {
 }
 
 function activeSessionsFile() {
-  return path.join(cursorHome(), "active_sessions.json");
+  return grokActiveSessionsFile();
 }
 
 function pidAlive(pid: number) {
@@ -502,6 +516,14 @@ class AgentSession {
         if (typeof value === "string" && value.trim()) found.push(value.trim());
       }
     }
+    const blob = textOf({
+      title: update.title,
+      content: update.content,
+      rawInput: update.rawInput,
+      rawOutput: update.rawOutput,
+    });
+    const planHit = blob.match(/(?:\/|\.cursor\/)[^\s\]'"`<>]+?\.plan\.md/i)?.[0];
+    if (planHit) found.push(planHit);
     return [...new Set(found)];
   }
 
@@ -545,7 +567,8 @@ class AgentSession {
       if (urls.length > 0) event.urls = urls;
     }
     const blob = textOf({ content: update.content, rawOutput: update.rawOutput });
-    if (/^diff --git |^@@ |^\+\+\+ |^--- /m.test(blob)) {
+    // Require real unified/git diff — bare `---` matches shell logs and dumps Execute cards at chat bottom.
+    if (/^diff --git /m.test(blob) || (/^@@[- ]/m.test(blob) && /^\+\+\+ /m.test(blob))) {
       event.diff = blob.slice(0, 20000);
     }
     return event;
@@ -938,7 +961,9 @@ export async function warmHost() {
 export async function acquire(threadId: string | null) {
   bindPoolHandlers();
   const pool = getPool();
-  const id = threadId ?? pool.liveId;
+  // Client draft id "live" is not a real ACP session — treat as new.
+  const requested = threadId && threadId !== "live" ? threadId : null;
+  const id = requested ?? pool.liveId;
   if (id) {
     const existing = pool.sessions.get(id);
     if (existing && !existing.isDead()) return existing;
@@ -947,9 +972,9 @@ export async function acquire(threadId: string | null) {
   }
 
   ensureCapacity(pool);
-  const session = new AgentSession(threadId);
-  if (threadId) {
-    pool.sessions.set(threadId, session);
+  const session = new AgentSession(requested);
+  if (requested) {
+    pool.sessions.set(requested, session);
     return session;
   }
   await session.ready();

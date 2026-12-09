@@ -5,7 +5,8 @@ import path from "node:path";
 import type { TranscriptMessage } from "@/lib/chat-record";
 import { readHostMessages } from "@/lib/host-transcript";
 import {
-  cursorHome,
+  agentHostSessionsDir,
+  grokActiveSessionsFile,
   phoneThreadsFile,
   phoneTombstoneFile,
   phoneThreadListCacheFile,
@@ -43,8 +44,8 @@ function tombstoneFile() {
   return phoneTombstoneFile();
 }
 
-const HOST = path.join(cursorHome(), "chats");
-const ACTIVE = path.join(cursorHome(), "active_sessions.json");
+const HOST = agentHostSessionsDir();
+const ACTIVE = grokActiveSessionsFile();
 
 function titleFrom(prompt: string) {
   const line = prompt.replace(/\s+/g, " ").trim();
@@ -124,10 +125,16 @@ async function readHostThreads(): Promise<Thread[]> {
             cwd?: string;
             workspacePath?: string;
             workspace?: string;
+            workspacePaths?: string[];
           };
           if (meta.isArchived) return null;
-          const owner = meta.cwd || meta.workspacePath || meta.workspace;
-          if (!owner || norm(owner) !== rootKey) return null;
+          const owners = [
+            meta.cwd,
+            meta.workspacePath,
+            meta.workspace,
+            ...(Array.isArray(meta.workspacePaths) ? meta.workspacePaths : []),
+          ].filter((value): value is string => typeof value === "string" && value.length > 0);
+          if (!owners.some((owner) => norm(owner) === rootKey)) return null;
           const stamp = meta.updatedAtMs || meta.createdAtMs || 0;
           return {
             id,
@@ -318,23 +325,118 @@ export function invalidateThreadList(removedId?: string) {
 }
 
 export async function getThread(id: string): Promise<Thread | null> {
-  const cached = threadListCache();
-  let thread = cached.value.find((item) => item.id === id);
-  if (!thread) {
-    const listed = await listThreads();
-    thread = listed.find((item) => item.id === id);
-  }
-  if (!thread) return null;
-  return attachMessages(thread);
+  const listed = await listThreads();
+  const summary = listed.find((item) => item.id === id);
+  if (!summary) return null;
+
+  // List cache strips prompts for payload size; reload full prompts for open/hydrate.
+  const [phone, history] = await Promise.all([readPhoneThreads(), readHistory()]);
+  const phoneRow = phone.find((item) => item.id === id);
+  const historyRow = history.find((item) => item.id === id);
+  // Phone store holds clean user text; history often prefixes the same turns with env rules.
+  const prompts =
+    phoneRow && phoneRow.prompts.length > 0
+      ? [...phoneRow.prompts]
+      : [...(historyRow?.prompts ?? [])];
+  const title =
+    (phoneRow?.title && phoneRow.title !== "Новий тред" ? phoneRow.title : "") ||
+    (summary.title && summary.title !== "Новий тред" ? summary.title : "") ||
+    titleFrom(prompts[0] ?? "");
+  const stamps = [phoneRow?.updatedAt, historyRow?.updatedAt, summary.updatedAt].filter(
+    (value): value is string => Boolean(value),
+  );
+  const updatedAt = stamps.sort().at(-1) || summary.updatedAt;
+
+  return attachMessages({
+    id,
+    title: title || "Новий тред",
+    updatedAt,
+    prompts,
+    messages: [],
+  });
 }
 
 async function attachMessages(thread: Thread): Promise<Thread> {
   const stored = await readMessages(thread.id);
-  if (stored?.some((message) => message.role === "assistant" && message.text.trim())) {
+  const hosted = readHostMessages(thread.id);
+
+  const score = (messages: TranscriptMessage[] | null | undefined) => {
+    let users = 0;
+    let assistants = 0;
+    let assistantChars = 0;
+    let withParts = 0;
+    let withImages = 0;
+    for (const message of messages ?? []) {
+      if (message.role === "user") {
+        users += 1;
+        if (Array.isArray(message.images) && message.images.length > 0) withImages += 1;
+      }
+      if (message.role === "assistant" && message.text.trim()) {
+        assistants += 1;
+        assistantChars += message.text.length;
+      }
+      if (
+        message.role === "assistant" &&
+        Array.isArray(message.parts) &&
+        message.parts.length > 0
+      ) {
+        withParts += 1;
+      }
+    }
+    return { users, assistants, assistantChars, withParts, withImages, total: messages?.length ?? 0 };
+  };
+
+  const carryUserMedia = (primary: TranscriptMessage[], secondary: TranscriptMessage[] | null | undefined) => {
+    if (!secondary?.length) return primary;
+    const secondaryUsers = secondary.filter((message) => message.role === "user");
+    let index = 0;
+    return primary.map((message) => {
+      if (message.role !== "user") return message;
+      const other = secondaryUsers[index++];
+      if (!other || other.role !== "user") return message;
+      const primaryImages = Array.isArray(message.images) ? message.images : [];
+      const primaryFiles = Array.isArray(message.files) ? message.files : [];
+      const images = Array.isArray(other.images) ? other.images : [];
+      const files = Array.isArray(other.files) ? other.files : [];
+      const richerImages = images.length > primaryImages.length ? images : primaryImages;
+      const richerFiles = files.length > primaryFiles.length ? files : primaryFiles;
+      if (!richerImages.length && !richerFiles.length) return message;
+      if (richerImages === primaryImages && richerFiles === primaryFiles) return message;
+      return {
+        ...message,
+        ...(richerImages.length ? { images: richerImages } : {}),
+        ...(richerFiles.length ? { files: richerFiles } : {}),
+      };
+    });
+  };
+
+  const phone = score(stored);
+  const host = score(hosted);
+  const phoneHasAssistant = phone.assistants > 0;
+  // Phone jsonl keeps chronological parts (tools interleaved with text). Host sqlite is
+  // flatter — prefer phone whenever it has structured parts so shell/tool order survives hydrate.
+  if (stored && phone.withParts > 0 && phoneHasAssistant) {
     return { ...thread, messages: stored };
   }
-  const hosted = readHostMessages(thread.id);
-  if (hosted && hosted.length > 0) return { ...thread, messages: hosted };
+  // Prefer phone when it alone keeps user attachment previews.
+  if (stored && phone.withImages > 0 && phone.withImages >= host.withImages) {
+    if (!hosted || host.assistants <= phone.assistants) {
+      return { ...thread, messages: stored };
+    }
+  }
+  const hostRicher =
+    !!hosted &&
+    hosted.length > 0 &&
+    (host.users > phone.users ||
+      host.assistants > phone.assistants ||
+      host.assistantChars > Math.floor(phone.assistantChars * 1.1) ||
+      (!phoneHasAssistant && host.assistants > 0));
+
+  if (hostRicher) return { ...thread, messages: carryUserMedia(hosted!, stored) };
+  if (stored && phoneHasAssistant) return { ...thread, messages: stored };
+  if (hosted && hosted.length > 0) return { ...thread, messages: carryUserMedia(hosted, stored) };
+  if (stored && stored.length > 0) return { ...thread, messages: stored };
+
   let summary = "";
   try {
     summary = (await readFile(path.join(HOST, thread.id, "grok-last-turn-summary"), "utf8")).trim();

@@ -134,7 +134,7 @@ const DOC = path.join(
   "04-slash-commands.md",
 );
 
-let cache: { at: number; rows: SessionCommand[] } | null = null;
+let cache: { at: number; rows: SessionCommand[] } | null = null; // promote/rebuild commands live under .cursor/commands
 let inflight: Promise<SessionCommand[]> | null = null;
 
 async function readBuiltins(rows: SessionCommand[], seen: Set<string>) {

@@ -1,19 +1,41 @@
 "use client";
 
 import { CheckIcon, ChevronRightIcon, LoaderCircleIcon, WrenchIcon } from "lucide-react";
-import { useMemo, useState, type ReactNode } from "react";
+import { memo, useMemo, useState, type ReactNode } from "react";
 
 import type { ChatMessage, ChatStep } from "@/components/chat-model";
 import { useI18n } from "@/components/i18n-provider";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { ImagePreviewDialog } from "@/components/image-preview-dialog";
 import { Spinner } from "@/components/ui/spinner";
-import type { AssistantPart } from "@/lib/assistant-parts";
-import { partsFromLegacy } from "@/lib/assistant-parts";
-import { ChatLinkPill, ChatRichText } from "@/lib/chat-rich-text";
-import { localServerUrls } from "@/lib/local-url";
+import { looksLikeSummarization, partsFromLegacy } from "@/lib/assistant-parts";
+import { ChatRichText } from "@/lib/chat-rich-text";
+import type { MessageKey } from "@/lib/i18n";
 
 type Assistant = Extract<ChatMessage, { role: "assistant" }>;
+
+function formatDuration(ms: number, t: (key: MessageKey, vars?: Record<string, string | number>) => string) {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  if (totalSec < 60) return t("chat.durationSec", { n: totalSec });
+  const minutes = Math.floor(totalSec / 60);
+  const seconds = totalSec % 60;
+  return t("chat.durationMinSec", { m: minutes, s: seconds });
+}
+
+function formatClock(at: number, locale: string) {
+  try {
+    return new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date(at));
+  } catch {
+    const date = new Date(at);
+    const hh = String(date.getHours()).padStart(2, "0");
+    const mm = String(date.getMinutes()).padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
+}
 
 function allSteps(message: Assistant): ChatStep[] {
   if (message.parts?.length) {
@@ -22,36 +44,29 @@ function allSteps(message: Assistant): ChatStep[] {
   return message.steps;
 }
 
-function messageText(message: Assistant) {
-  if (message.parts?.length) {
-    return message.parts
-      .filter((part): part is Extract<AssistantPart, { kind: "text" }> => part.kind === "text")
-      .map((part) => part.text)
-      .join("");
-  }
-  return message.text;
-}
-
-function serverLinks(message: Assistant) {
-  const text = messageText(message);
-  const found = allSteps(message)
-    .filter((step) => step.kind !== "image")
-    .flatMap((step: ChatStep) => step.urls ?? [])
-    .filter((url) => !url.startsWith("data:") && !text.includes(url));
-  for (const url of localServerUrls(text)) {
-    // already rendered inline from message text
-    if (text.includes(url) || text.includes(url.replace(/^https?:\/\//i, ""))) continue;
-    if (!found.includes(url)) found.push(url);
-  }
-  return found;
-}
-
 function imageSteps(message: Assistant) {
   return allSteps(message).filter((step) => step.kind === "image" && (step.urls?.[0] || step.paths[0]));
 }
 
+function isShellishStep(step: ChatStep) {
+  const kind = step.kind || "";
+  const title = step.title || "";
+  return (
+    /^(execute|shell|bash|command|terminal|powershell|pwsh)$/i.test(kind) ||
+    /^Execute/i.test(title) ||
+    /^Shell/i.test(title)
+  );
+}
+
+function isRealFileDiff(diff: string) {
+  return /^diff --git /m.test(diff) || (/^@@[- ]/m.test(diff) && /^\+\+\+ /m.test(diff));
+}
+
 function diffSteps(message: Assistant) {
-  return allSteps(message).filter((step) => Boolean(step.diff));
+  // File edits only — never promote shell/Execute stdout into always-open bottom cards.
+  return allSteps(message).filter(
+    (step) => Boolean(step.diff) && !isShellishStep(step) && isRealFileDiff(step.diff || ""),
+  );
 }
 
 function stepRunning(step: ChatStep) {
@@ -104,6 +119,40 @@ function ToolRow({ step }: { step: ChatStep }) {
         {running ? t("status.running") : failed ? t("status.failed") : t("status.completed")}
       </span>
     </div>
+  );
+}
+
+function DiffBlock({ step }: { step: ChatStep }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="min-w-0 overflow-hidden rounded-xl border">
+      <div className="flex items-center gap-1 border-b px-2 py-1.5">
+        <CollapsibleTrigger asChild>
+          <Button type="button" variant="ghost" className="h-8 min-w-0 flex-1 justify-start gap-2 px-1">
+            <ChevronRightIcon className={`size-3.5 shrink-0 transition-transform ${open ? "rotate-90" : ""}`} />
+            <span className="min-w-0 flex-1 truncate text-left text-xs">{step.title || "diff"}</span>
+          </Button>
+        </CollapsibleTrigger>
+        {step.paths[0] ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-7 shrink-0 text-xs"
+            onClick={() => {
+              window.dispatchEvent(new CustomEvent("cursor-mobile-open-file", { detail: { path: step.paths[0] } }));
+            }}
+          >
+            Code
+          </Button>
+        ) : null}
+      </div>
+      <CollapsibleContent>
+        <pre className="max-h-64 overflow-auto bg-muted/30 p-3 font-mono text-[11px] leading-4 whitespace-pre-wrap">
+          {step.diff}
+        </pre>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 
@@ -177,8 +226,87 @@ function ThoughtBlock({ thought, pending }: { thought: string; pending?: boolean
   );
 }
 
+function NoticeBlock({ text, tone }: { text: string; tone?: "summary" }) {
+  const { t } = useI18n();
+  const isSummary = tone === "summary" || looksLikeSummarization(text) || text === "summarizing" || text === "summarized";
+  const done = text === "summarized" || (/summarized|стиснуто/i.test(text) && text !== "summarizing");
+  const label = !isSummary ? text : done ? t("acp.summarized") : t("acp.summarizing");
+  return (
+    <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12.5px] text-amber-100">
+      {label}
+    </div>
+  );
+}
+
+function coalesceParts(parts: NonNullable<Assistant["parts"]>) {
+  const out: NonNullable<Assistant["parts"]> = [];
+  let answerStarted = false;
+
+  const mergeTools = (
+    target: Extract<NonNullable<Assistant["parts"]>[number], { kind: "tools" }>,
+    steps: Extract<NonNullable<Assistant["parts"]>[number], { kind: "tools" }> ["steps"],
+  ) => {
+    const seen = new Set(target.steps.map((step) => step.id));
+    const merged = [...target.steps];
+    for (const step of steps) {
+      if (seen.has(step.id)) {
+        const index = merged.findIndex((item) => item.id === step.id);
+        if (index >= 0) merged[index] = step;
+      } else {
+        seen.add(step.id);
+        merged.push(step);
+      }
+    }
+    return { ...target, steps: merged };
+  };
+
+  for (const part of parts) {
+    if (part.kind === "text") answerStarted = true;
+
+    if (!answerStarted && part.kind === "thought") {
+      const index = out.findIndex((item) => item.kind === "thought");
+      if (index >= 0 && out[index]?.kind === "thought") {
+        const current = out[index];
+        out[index] = {
+          ...current,
+          text: `${current.text}
+
+${part.text}`.slice(-12000),
+        };
+        continue;
+      }
+    }
+
+    if (!answerStarted && part.kind === "tools") {
+      const index = out.findIndex((item) => item.kind === "tools");
+      if (index >= 0 && out[index]?.kind === "tools") {
+        out[index] = mergeTools(out[index], part.steps);
+        continue;
+      }
+    }
+
+    const last = out[out.length - 1];
+    if (part.kind === "thought" && last?.kind === "thought") {
+      out[out.length - 1] = { ...last, text: `${last.text}
+
+${part.text}`.slice(-12000) };
+      continue;
+    }
+    if (part.kind === "tools" && last?.kind === "tools") {
+      out[out.length - 1] = mergeTools(last, part.steps);
+      continue;
+    }
+    if (part.kind === "text" && last?.kind === "text") {
+      out[out.length - 1] = { ...last, text: last.text + part.text };
+      continue;
+    }
+    out.push(part);
+  }
+  return out;
+}
+
 function renderParts(message: Assistant) {
-  const parts =
+  const raw =
     message.parts && message.parts.length > 0
       ? message.parts
       : partsFromLegacy({
@@ -186,6 +314,7 @@ function renderParts(message: Assistant) {
           thought: message.thought,
           steps: message.steps,
         });
+  const parts = coalesceParts(raw);
   const nodes: ReactNode[] = [];
   if (message.pending && parts.length === 0) {
     nodes.push(<ThoughtBlock key="pending-thought" thought="" pending />);
@@ -201,65 +330,63 @@ function renderParts(message: Assistant) {
       );
     } else if (part.kind === "tools") {
       nodes.push(<ToolsBlock key={part.id} steps={part.steps} />);
+    } else if (part.kind === "notice") {
+      nodes.push(<NoticeBlock key={part.id} text={part.text} tone={part.tone} />);
     } else if (part.kind === "text" && part.text) {
       nodes.push(<ChatRichText key={part.id} text={part.text} />);
     }
   }
-  if (message.pending && parts.every((part) => part.kind !== "thought") && parts.length > 0) {
-    // keep spinner only when still waiting before first thought/text — already handled above
-  }
   return nodes;
 }
 
-export function AssistantMessage({ message }: { message: Assistant }) {
-  const links = useMemo(() => serverLinks(message), [message]);
+export const AssistantMessage = memo(function AssistantMessage({ message }: { message: Assistant }) {
+  const { t, locale } = useI18n();
   const images = useMemo(() => imageSteps(message), [message]);
   const diffs = useMemo(() => diffSteps(message), [message]);
+  const [previewImage, setPreviewImage] = useState<{ src: string; title?: string } | null>(null);
+  const replyMeta =
+    !message.pending &&
+    typeof message.startedAt === "number" &&
+    typeof message.endedAt === "number" &&
+    message.endedAt >= message.startedAt
+      ? t("chat.replyMeta", {
+          duration: formatDuration(message.endedAt - message.startedAt, t),
+          time: formatClock(message.endedAt, locale),
+        })
+      : null;
 
   return (
-    <div className="flex min-w-0 flex-col gap-2">
+    <div data-chat-msg className="flex min-w-0 flex-col gap-2">
       {renderParts(message)}
       {images.map((step) => {
         const src = step.urls?.[0];
         if (!src) return null;
         return (
           <figure key={step.id} className="overflow-hidden rounded-xl border">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={src} alt={step.title} className="max-h-80 w-full object-contain bg-muted/30" />
+            <button
+              type="button"
+              className="block w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => setPreviewImage({ src, title: step.title || undefined })}
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={src} alt={step.title} className="max-h-80 w-full object-contain bg-muted/30" />
+            </button>
             {step.title ? <figcaption className="px-3 py-2 text-xs text-muted-foreground">{step.title}</figcaption> : null}
           </figure>
         );
       })}
       {diffs.map((step) => (
-        <div key={`diff-${step.id}`} className="overflow-hidden rounded-xl border">
-          <div className="flex items-center justify-between gap-2 border-b px-3 py-2">
-            <p className="truncate text-xs">{step.title || "diff"}</p>
-            {step.paths[0] ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className="h-7 shrink-0 text-xs"
-                onClick={() => {
-                  window.dispatchEvent(new CustomEvent("cursor-mobile-open-file", { detail: { path: step.paths[0] } }));
-                }}
-              >
-                Code
-              </Button>
-            ) : null}
-          </div>
-          <pre className="max-h-64 overflow-auto bg-muted/30 p-3 font-mono text-[11px] leading-4 whitespace-pre-wrap">
-            {step.diff}
-          </pre>
-        </div>
+        <DiffBlock key={`diff-${step.id}`} step={step} />
       ))}
-      {links.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-1.5 pt-1">
-          {links.map((url) => (
-            <ChatLinkPill key={url} url={url} />
-          ))}
-        </div>
-      ) : null}
+      {replyMeta ? <p className="text-[11px] leading-4 text-muted-foreground">{replyMeta}</p> : null}
+      <ImagePreviewDialog
+        src={previewImage?.src ?? null}
+        title={previewImage?.title ?? null}
+        open={Boolean(previewImage)}
+        onOpenChange={(next) => {
+          if (!next) setPreviewImage(null);
+        }}
+      />
     </div>
   );
-}
+});

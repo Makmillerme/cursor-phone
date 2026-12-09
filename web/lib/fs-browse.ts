@@ -1,75 +1,128 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
+
+import {
+  assertAllowedWorkspacePath,
+  crumbsForPath,
+  findMountForPath,
+  parentWithinSandbox,
+  virtualRootListing,
+  workspaceMounts,
+} from "@/lib/workspace-roots";
 
 const SKIP = new Set(["$Recycle.Bin", "System Volume Information", "node_modules", ".next"]);
 
-function windowsDrives() {
-  const drives: string[] = [];
-  for (let code = 65; code <= 90; code += 1) {
-    const letter = String.fromCharCode(code);
-    const root = `${letter}:\\`;
-    if (existsSync(root)) drives.push(root);
-  }
-  return drives;
+export function defaultBrowsePath() {
+  return "";
 }
 
-export function defaultBrowsePath() {
-  if (process.platform === "win32") return os.homedir();
-  return os.homedir() || "/";
+function cleanEntryName(name: string) {
+  const trimmed = name.trim();
+  if (!trimmed) throw new Error("Вкажи назву");
+  if (trimmed === "." || trimmed === "..") throw new Error("Некоректна назва");
+  if (/[\\/:*?"<>|\0]/.test(trimmed)) throw new Error("Некоректна назва");
+  if (trimmed.startsWith(".")) throw new Error("Назва не може починатись з крапки");
+  return trimmed;
+}
+
+function isMountRoot(absolute: string) {
+  return workspaceMounts().some((mount) => {
+    if (!mount.available) return false;
+    try {
+      return path.resolve(absolute) === path.resolve(mount.absolute);
+    } catch {
+      return false;
+    }
+  });
 }
 
 export async function browseAbsolute(input: string) {
   const trimmed = input.trim();
-  let absolute: string;
-
   if (!trimmed) {
-    if (process.platform === "win32") {
-      const drives = windowsDrives();
-      return {
-        path: "",
-        absolute: "",
-        parent: null as string | null,
-        name: "Диски",
-        items: drives.map((drive) => ({
-          name: drive.replace(/\\$/, ""),
-          kind: "dir" as const,
-          absolute: drive,
-        })),
-      };
-    }
-    absolute = "/";
-  } else {
-    absolute = path.resolve(trimmed);
+    return virtualRootListing();
   }
 
+  const { absolute, mount } = await assertAllowedWorkspacePath(trimmed);
   const info = await stat(absolute);
   if (!info.isDirectory()) throw new Error("Це не директорія");
   const real = await realpath(absolute);
 
   const entries = await readdir(real, { withFileTypes: true });
   const items = entries
-    .filter((entry) => entry.isDirectory() && !SKIP.has(entry.name) && !entry.name.startsWith("$"))
+    .filter(
+      (entry) =>
+        entry.isDirectory() &&
+        !SKIP.has(entry.name) &&
+        !entry.name.startsWith("$") &&
+        !entry.name.startsWith("."),
+    )
     .map((entry) => ({
       name: entry.name,
       kind: "dir" as const,
       absolute: path.join(real, entry.name),
+      available: true as const,
+      mountId: mount.id,
+      editable: true as const,
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
 
-  const parentDir = path.dirname(real);
-  const atRoot =
-    process.platform === "win32"
-      ? /^[a-zA-Z]:[\\/]?$/.test(real) || parentDir === real
-      : real === "/";
-  const parent = atRoot ? (process.platform === "win32" ? "" : null) : parentDir;
+  const parent = parentWithinSandbox(real);
 
   return {
     path: real,
     absolute: real,
-    parent,
-    name: path.basename(real) || real,
+    parent: parent === "" ? "" : parent,
+    name: path.basename(real) || mount.label,
+    atVirtualRoot: false as const,
+    crumbs: crumbsForPath(real),
     items,
   };
+}
+
+export async function mutateSandbox(
+  op: "create-dir" | "rename" | "delete",
+  targetPath: string,
+  rawName = "",
+) {
+  const { absolute, mount } = await assertAllowedWorkspacePath(targetPath);
+
+  if (op === "create-dir") {
+    const name = cleanEntryName(rawName);
+    const next = path.join(absolute, name);
+    if (existsSync(next)) throw new Error("Вже існує");
+    if (!findMountForPath(next)) throw new Error("Дозволені лише Project і Download");
+    mkdirSync(next, { recursive: false });
+    return { absolute: next, parent: absolute, name, kind: "dir" as const, mountId: mount.id, op };
+  }
+
+  if (isMountRoot(absolute)) {
+    throw new Error("Кореневі Project і Download змінювати не можна");
+  }
+
+  const parent = path.dirname(absolute);
+  if (!findMountForPath(parent)) throw new Error("Дозволені лише Project і Download");
+
+  if (op === "rename") {
+    const name = cleanEntryName(rawName);
+    const next = path.join(parent, name);
+    if (existsSync(next)) throw new Error("Вже існує");
+    if (!findMountForPath(next)) throw new Error("Дозволені лише Project і Download");
+    renameSync(absolute, next);
+    return { absolute: next, parent, name, kind: "dir" as const, mountId: mount.id, op };
+  }
+
+  rmSync(absolute, { recursive: true, force: false });
+  return {
+    absolute,
+    parent,
+    name: path.basename(absolute),
+    kind: "dir" as const,
+    mountId: mount.id,
+    op,
+  };
+}
+
+export function pathExists(dir: string) {
+  return existsSync(dir);
 }

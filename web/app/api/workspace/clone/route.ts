@@ -3,6 +3,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 
 import { setLocalWorkspace, targetLabel } from "@/lib/workspace-target";
+import { assertAllowedWorkspacePath } from "@/lib/workspace-roots";
 
 function run(file: string, args: string[], cwd: string) {
   return new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
@@ -34,7 +35,8 @@ export async function POST(request: Request) {
   }
 
   try {
-    await mkdir(parent, { recursive: true });
+    const allowed = await assertAllowedWorkspacePath(parent);
+    await mkdir(allowed.absolute, { recursive: true });
     const guessed =
       body.name?.trim() ||
       url
@@ -43,8 +45,8 @@ export async function POST(request: Request) {
         .filter(Boolean)
         .at(-1) ||
       "repo";
-    const dest = path.join(path.resolve(parent), guessed);
-    const result = await run("git", ["clone", url, dest], path.resolve(parent));
+    const dest = path.join(/*turbopackIgnore: true*/ allowed.absolute, guessed);
+    const result = await run("git", ["clone", url, dest], allowed.absolute);
     if (result.code !== 0) {
       return Response.json(
         { error: (result.stderr || result.stdout || "git clone не вдався").trim().slice(0, 500) },
