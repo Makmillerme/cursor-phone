@@ -16,11 +16,6 @@ function strip(value: string) {
     .trim();
 }
 
-function env(name: string) {
-  const value = process.env[name]?.trim();
-  return value ? value : null;
-}
-
 async function fetchHtml(url: string) {
   const response = await fetch(url, {
     headers: {
@@ -103,67 +98,6 @@ function hitsFromBing(html: string): SearchHit[] {
   return hits;
 }
 
-async function searchGoogleCse(query: string): Promise<SearchHit[]> {
-  const key = env("GOOGLE_API_KEY");
-  const cx = env("GOOGLE_CSE_ID") || env("GOOGLE_SEARCH_ENGINE_ID");
-  if (!key || !cx) return [];
-  const url = new URL("https://www.googleapis.com/customsearch/v1");
-  url.searchParams.set("key", key);
-  url.searchParams.set("cx", cx);
-  url.searchParams.set("q", query);
-  url.searchParams.set("num", "10");
-  url.searchParams.set("hl", "uk");
-  const response = await fetch(url, { signal: AbortSignal.timeout(15_000) });
-  if (!response.ok) return [];
-  const body = (await response.json()) as {
-    items?: { title?: string; link?: string; snippet?: string }[];
-  };
-  return (body.items ?? [])
-    .flatMap((item) => {
-      if (!item.title || !item.link || !/^https?:\/\//i.test(item.link)) return [];
-      return [
-        {
-          title: item.title.slice(0, 140),
-          url: item.link,
-          snippet: (item.snippet ?? "").slice(0, 220),
-          source: "google",
-        },
-      ];
-    })
-    .slice(0, 10);
-}
-
-async function searchSerperGoogle(query: string): Promise<SearchHit[]> {
-  const key = env("SERPER_API_KEY");
-  if (!key) return [];
-  const response = await fetch("https://google.serper.dev/search", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-api-key": key,
-    },
-    body: JSON.stringify({ q: query, gl: "ua", hl: "uk", num: 10 }),
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!response.ok) return [];
-  const body = (await response.json()) as {
-    organic?: { title?: string; link?: string; snippet?: string }[];
-  };
-  return (body.organic ?? [])
-    .flatMap((item) => {
-      if (!item.title || !item.link || !/^https?:\/\//i.test(item.link)) return [];
-      return [
-        {
-          title: item.title.slice(0, 140),
-          url: item.link,
-          snippet: (item.snippet ?? "").slice(0, 220),
-          source: "google",
-        },
-      ];
-    })
-    .slice(0, 10);
-}
-
 async function searchBing(query: string): Promise<SearchHit[]> {
   const encoded = encodeURIComponent(query);
   const html = await fetchHtml(`https://www.bing.com/search?q=${encoded}&setlang=uk-ua`);
@@ -191,10 +125,7 @@ async function searchDuck(query: string): Promise<SearchHit[]> {
 }
 
 export function searchProviderStatus() {
-  return {
-    googleCse: Boolean(env("GOOGLE_API_KEY") && (env("GOOGLE_CSE_ID") || env("GOOGLE_SEARCH_ENGINE_ID"))),
-    serper: Boolean(env("SERPER_API_KEY")),
-  };
+  return { bing: true, duckduckgo: true };
 }
 
 export async function searchWeb(query: string) {
@@ -202,8 +133,6 @@ export async function searchWeb(query: string) {
   if (!q) return [] as SearchHit[];
 
   const providers: Array<() => Promise<SearchHit[]>> = [
-    () => searchGoogleCse(q),
-    () => searchSerperGoogle(q),
     () => searchBing(q),
     () => searchDuck(q),
   ];

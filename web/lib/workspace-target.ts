@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { mobileStateDir } from "@/lib/mobile-env";
+import { canonicalLocalWorkspacePath } from "@/lib/workspace-roots";
 
 function stateDir() {
   return mobileStateDir();
@@ -34,6 +35,95 @@ export function targetLabel(target: WorkspaceTarget) {
   return `${target.user}@${target.host}:${target.cwd}`;
 }
 
+function readJsonFile(filePath: string): unknown {
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function mergeWorkspaceStateDir(fromDir: string, toDir: string) {
+  mkdirSync(toDir, { recursive: true });
+  const fromThreads = readJsonFile(path.join(fromDir, "threads.json"));
+  const toThreads = readJsonFile(path.join(toDir, "threads.json"));
+  if (Array.isArray(fromThreads)) {
+    const map = new Map<string, Record<string, unknown>>();
+    if (Array.isArray(toThreads)) {
+      for (const row of toThreads) {
+        if (row && typeof row === "object" && typeof (row as { id?: string }).id === "string") {
+          map.set((row as { id: string }).id, row as Record<string, unknown>);
+        }
+      }
+    }
+    for (const row of fromThreads) {
+      if (!row || typeof row !== "object" || typeof (row as { id?: string }).id !== "string") continue;
+      const id = (row as { id: string }).id;
+      const prev = map.get(id);
+      if (!prev) {
+        map.set(id, row as Record<string, unknown>);
+        continue;
+      }
+      const prevUpdated = String(prev.updatedAt || "");
+      const nextUpdated = String((row as { updatedAt?: string }).updatedAt || "");
+      map.set(id, nextUpdated >= prevUpdated ? (row as Record<string, unknown>) : prev);
+    }
+    writeFileSync(path.join(toDir, "threads.json"), `${JSON.stringify([...map.values()], null, 2)}\n`, "utf8");
+  }
+
+  const fromDeleted = readJsonFile(path.join(fromDir, "deleted-threads.json"));
+  const toDeleted = readJsonFile(path.join(toDir, "deleted-threads.json"));
+  const deleted = new Set<string>();
+  for (const list of [fromDeleted, toDeleted]) {
+    if (!Array.isArray(list)) continue;
+    for (const id of list) if (typeof id === "string") deleted.add(id);
+  }
+  if (deleted.size) {
+    writeFileSync(path.join(toDir, "deleted-threads.json"), `${JSON.stringify([...deleted], null, 2)}\n`, "utf8");
+  }
+
+  const fromTranscripts = path.join(fromDir, "transcripts");
+  const toTranscripts = path.join(toDir, "transcripts");
+  if (existsSync(fromTranscripts)) {
+    mkdirSync(toTranscripts, { recursive: true });
+    for (const name of readdirSync(fromTranscripts)) {
+      const dest = path.join(toTranscripts, name);
+      if (existsSync(dest)) continue;
+      try {
+        copyFileSync(path.join(fromTranscripts, name), dest);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  try {
+    unlinkSync(path.join(toDir, "thread-list-cache.json"));
+  } catch {
+    /* ignore */
+  }
+}
+
+function migrateWorkspaceStateDir(fromPath: string, toPath: string) {
+  if (!fromPath || !toPath || fromPath === toPath) return;
+  const from = path.join(stateDir(), "workspaces", encodeURIComponent(fromPath.replaceAll("\\", "/")));
+  const to = path.join(stateDir(), "workspaces", encodeURIComponent(toPath.replaceAll("\\", "/")));
+  if (!existsSync(from)) return;
+  if (!existsSync(to)) {
+    try {
+      renameSync(from, to);
+    } catch {
+      /* best-effort */
+    }
+    return;
+  }
+  try {
+    mergeWorkspaceStateDir(from, to);
+  } catch {
+    /* best-effort */
+  }
+}
+
 export function getWorkspaceTarget(): WorkspaceTarget | null {
   try {
     const raw = readFileSync(activeWorkspaceFile(), "utf8");
@@ -51,7 +141,21 @@ export function getWorkspaceTarget(): WorkspaceTarget | null {
     if (typeof parsed.path === "string" && parsed.path.trim()) {
       const resolved = path.resolve(parsed.path.trim());
       if (!existsSync(resolved)) return null;
-      return { kind: "local", path: resolved };
+      const canonical = canonicalLocalWorkspacePath(resolved);
+      if (canonical !== resolved) {
+        migrateWorkspaceStateDir(resolved.replaceAll("\\", "/"), canonical.replaceAll("\\", "/"));
+        try {
+          writeFileSync(
+            activeWorkspaceFile(),
+            JSON.stringify({ kind: "local", path: canonical }, null, 2),
+            "utf8",
+          );
+        } catch {
+          /* ignore */
+        }
+      }
+      migrateWorkspaceStateDir("/root/Project/cursormobile", canonical.replaceAll("\\", "/"));
+      return { kind: "local", path: canonical };
     }
     return null;
   } catch {
@@ -60,7 +164,12 @@ export function getWorkspaceTarget(): WorkspaceTarget | null {
 }
 
 export function setLocalWorkspace(dir: string) {
-  const resolved = path.resolve(dir);
+  const raw = path.resolve(dir);
+  const resolved = canonicalLocalWorkspacePath(raw);
+  const rawKey = raw.replaceAll("\\", "/");
+  const resolvedKey = resolved.replaceAll("\\", "/");
+  if (rawKey !== resolvedKey) migrateWorkspaceStateDir(rawKey, resolvedKey);
+  migrateWorkspaceStateDir("/root/Project/cursormobile", resolvedKey);
   mkdirSync(stateDir(), { recursive: true });
   const target: LocalTarget = { kind: "local", path: resolved };
   writeFileSync(activeWorkspaceFile(), JSON.stringify(target, null, 2), "utf8");

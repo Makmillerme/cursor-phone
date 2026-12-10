@@ -101,6 +101,27 @@ export function cleanDisplayName(name: string) {
   return text || name;
 }
 
+/** Collapse "Claude Sonnet 4.5" / "claude-sonnet-4-5" style labels for dedupe. */
+export function modelNameKey(name: string) {
+  return cleanDisplayName(name)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+function preferFamilyId(current: string, challenger: string, preferredId = "") {
+  const preferredFamily = preferredId ? parseModelId(preferredId).family : "";
+  if (preferredFamily && challenger === preferredFamily) return challenger;
+  if (preferredFamily && current === preferredFamily) return current;
+  const score = (id: string) => {
+    let n = 0;
+    if (id.startsWith("cursor-")) n -= 2;
+    if (id.includes(".")) n += 1; // prefer dotted ids over dashed (claude-4.5-sonnet vs claude-sonnet-4-5)
+    n -= id.length / 1000;
+    return n;
+  };
+  return score(challenger) > score(current) ? challenger : current;
+}
+
 export function preferredEffort(values: string[]) {
   for (const effort of ["high", "medium", "xhigh", "low", "max", "none"]) {
     if (values.includes(effort)) return effort;
@@ -172,24 +193,53 @@ export function groupModelCatalog(rows: ChatModelInfo[], preferredId = ""): Grou
   const fastModels: string[] = [];
   const variants: ModelVariant[] = [];
 
+  // Collapse duplicate display names (claude-4.5-sonnet vs claude-sonnet-4-5, cursor-grok-*).
+  const byName = new Map<
+    string,
+    { id: string; name: string; context: number | null; variants: ModelVariant[] }
+  >();
   for (const [id, family] of families) {
+    if (id === "auto" && families.has("default")) continue;
+    const nameKey = modelNameKey(family.name) || id;
+    const existing = byName.get(nameKey);
+    if (!existing) {
+      byName.set(nameKey, { id, name: family.name, context: family.context, variants: [...family.variants] });
+      continue;
+    }
+    const keepId = preferFamilyId(existing.id, id, preferredId);
+    if (keepId === id) {
+      existing.id = id;
+      if (family.name.length < existing.name.length) existing.name = family.name;
+    }
+    existing.variants.push(...family.variants);
+    if (family.context && (existing.context === null || family.context > existing.context)) {
+      existing.context = family.context;
+    }
+  }
+
+  for (const family of byName.values()) {
+    const id = family.id;
+    // Remap merged aliases so resolveVariantId matches the kept family id.
+    const remapped = family.variants.map((item) =>
+      item.family === id ? item : { ...item, family: id },
+    );
     models.push({ id, name: family.name, context: family.context });
-    variants.push(...family.variants);
+    variants.push(...remapped);
     const values = [
-      ...new Set(family.variants.map((item) => item.effort).filter((item): item is string => Boolean(item))),
+      ...new Set(remapped.map((item) => item.effort).filter((item): item is string => Boolean(item))),
     ].sort((left, right) => {
       const a = EFFORT_ORDER.indexOf(left);
       const b = EFFORT_ORDER.indexOf(right);
       return (a === -1 ? 99 : a) - (b === -1 ? 99 : b);
     });
     efforts[id] = values.map((value) => ({ value, name: value }));
-    if (family.variants.some((item) => item.fast)) fastModels.push(id);
+    if (remapped.some((item) => item.fast)) fastModels.push(id);
   }
 
   const preferredFamily = preferredId ? parseModelId(preferredId).family : "";
   const model =
     (preferredFamily && models.some((item) => item.id === preferredFamily) ? preferredFamily : "") ||
-    models.find((item) => item.id === "auto")?.id ||
+    models.find((item) => item.id === "default" || item.id === "auto")?.id ||
     models[0]?.id ||
     "";
   const effortValues = efforts[model]?.map((item) => item.value) ?? [];

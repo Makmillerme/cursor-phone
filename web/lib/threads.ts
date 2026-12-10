@@ -12,7 +12,8 @@ import {
   phoneThreadListCacheFile,
   requireWorkspace,
 } from "@/lib/runtime-config";
-import { readMessages, removeMessages, renameMessages } from "@/lib/transcript";
+import { workspacePathAliases } from "@/lib/workspace-roots";
+import { readMessages, removeMessages, renameMessages, truncateMessages } from "@/lib/transcript";
 
 export type Thread = {
   id: string;
@@ -20,6 +21,8 @@ export type Thread = {
   updatedAt: string;
   prompts: string[];
   messages: TranscriptMessage[];
+  /** After edit/resend: prefer phone transcript of this length over richer host. */
+  conversationCut?: { keepMessages: number; at: number };
 };
 
 function encodeCwdKey(cwd: string) {
@@ -109,7 +112,7 @@ async function readHostThreads(): Promise<Thread[]> {
     return [];
   }
   const norm = (value: string) => value.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
-  const rootKey = norm(root);
+  const rootKeys = new Set(workspacePathAliases(root).map(norm));
   const ids = names.filter((id) => /^[0-9a-f-]{36}$/i.test(id));
   const threads: Thread[] = [];
   const chunk = 64;
@@ -134,7 +137,7 @@ async function readHostThreads(): Promise<Thread[]> {
             meta.workspace,
             ...(Array.isArray(meta.workspacePaths) ? meta.workspacePaths : []),
           ].filter((value): value is string => typeof value === "string" && value.length > 0);
-          if (!owners.some((owner) => norm(owner) === rootKey)) return null;
+          if (!owners.some((owner) => rootKeys.has(norm(owner)))) return null;
           const stamp = meta.updatedAtMs || meta.createdAtMs || 0;
           return {
             id,
@@ -359,6 +362,14 @@ export async function getThread(id: string): Promise<Thread | null> {
 async function attachMessages(thread: Thread): Promise<Thread> {
   const stored = await readMessages(thread.id);
   const hosted = readHostMessages(thread.id);
+  // Edit/resend cut: never let richer host revive the truncated tail.
+  if (
+    thread.conversationCut &&
+    stored &&
+    stored.length === thread.conversationCut.keepMessages
+  ) {
+    return { ...thread, messages: stored };
+  }
 
   const score = (messages: TranscriptMessage[] | null | undefined) => {
     let users = 0;
@@ -528,6 +539,23 @@ export async function renameThread(from: string, to: string) {
   slot.generation += 1;
   slot.inflight = null;
   if (slot.key) writeThreadListSnapshot(slot.key, slot.value);
+}
+
+export async function truncateThreadHistory(id: string, keepUserTurns: number, keepMessages: number) {
+  if (!id) return;
+  if ((await readDeleted()).includes(id)) return;
+  const threads = await readPhoneThreads();
+  const found = threads.find((thread) => thread.id === id);
+  if (!found) return;
+  const keep = Math.max(0, keepUserTurns);
+  found.prompts = found.prompts.slice(0, keep);
+  found.conversationCut = { keepMessages: Math.max(0, keepMessages), at: Date.now() };
+  found.updatedAt = new Date().toISOString();
+  const store = storeFile();
+  await mkdir(path.dirname(store), { recursive: true });
+  await writeFile(store, JSON.stringify(threads.slice(0, 80), null, 2));
+  upsertCachedThread(found);
+  await truncateMessages(id, keepMessages);
 }
 
 export async function rememberThread(id: string, prompt: string) {
