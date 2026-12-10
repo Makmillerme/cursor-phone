@@ -72,10 +72,10 @@ export function applyCli(settings: { cli: { version: string | null; email: strin
 export function clearCli() {
   const memory = slot();
   memory.snap = {
-    version: null,
+    version: memory.snap?.version ?? null,
     email: null,
     loggedIn: false,
-    at: 0,
+    at: Date.now(),
   };
   persist(memory.snap);
 }
@@ -91,16 +91,45 @@ export async function refreshCli(force = false): Promise<CliSnap> {
   }
   if (memory.inflight) return memory.inflight;
   memory.inflight = (async () => {
-    const [auth, version] = await Promise.all([agentAuthStatus(), agentVersion()]);
-    const snap: CliSnap = {
-      version,
-      email: auth.email,
-      loggedIn: auth.loggedIn,
-      at: Date.now(),
-    };
-    memory.snap = snap;
-    persist(snap);
-    return snap;
+    const previous = memory.snap ?? fromDisk();
+    try {
+      const [auth, version] = await Promise.all([agentAuthStatus(), agentVersion()]);
+      // Timeout/spawn failure must not wipe a known logged-in snap (launcher flicker).
+      if (!auth.probed) {
+        if (previous) {
+          memory.snap = previous;
+          return previous;
+        }
+        return {
+          version: version ?? null,
+          email: null,
+          loggedIn: false,
+          at: Date.now(),
+        };
+      }
+      const snap: CliSnap = {
+        version: version ?? previous?.version ?? null,
+        email: auth.email,
+        loggedIn: auth.loggedIn,
+        at: Date.now(),
+      };
+      memory.snap = snap;
+      persist(snap);
+      return snap;
+    } catch {
+      if (previous) {
+        memory.snap = previous;
+        return previous;
+      }
+      const snap: CliSnap = {
+        version: null,
+        email: null,
+        loggedIn: false,
+        at: Date.now(),
+      };
+      memory.snap = snap;
+      return snap;
+    }
   })().finally(() => {
     memory.inflight = null;
   });

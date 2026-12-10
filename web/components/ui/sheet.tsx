@@ -75,11 +75,14 @@ function SheetContent({
   children,
   side = "right",
   showCloseButton = true,
+  "data-composer-sheet": composerSheetAttr,
   ...props
 }: React.ComponentProps<typeof SheetPrimitive.Content> & {
   side?: "top" | "right" | "bottom" | "left"
   showCloseButton?: boolean
+  "data-composer-sheet"?: string | ""
 }) {
+  const keepComposerFocus = composerSheetAttr !== undefined
   const { t } = useI18n()
   const closeRef = React.useRef<HTMLButtonElement>(null)
   const contentRef = React.useRef<HTMLDivElement | null>(null)
@@ -377,6 +380,7 @@ function SheetContent({
         ref={contentRef}
         data-slot="sheet-content"
         data-side={side}
+        {...(keepComposerFocus ? { "data-composer-sheet": composerSheetAttr || "" } : {})}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
@@ -401,6 +405,8 @@ function SheetContent({
           ref={closeRef}
           type="button"
           data-slot="sheet-close"
+          tabIndex={keepComposerFocus ? -1 : undefined}
+          onPointerDown={keepComposerFocus ? (event) => event.preventDefault() : undefined}
           className={cn(
             buttonVariants({ variant: "ghost", size: "icon-sm" }),
             showCloseButton ? "absolute top-3 right-3" : "sr-only",

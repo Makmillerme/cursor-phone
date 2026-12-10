@@ -43,13 +43,21 @@ function normalizeUrl(value: string) {
 }
 
 function urlLabel(url: string) {
+  // Full website URLs stay complete; only file paths use shortenPath.
+  const trimmed = url.trim().replace(/[),.;]+$/g, "");
   try {
-    const parsed = new URL(normalizeUrl(url));
-    const path = parsed.pathname === "/" ? "" : parsed.pathname;
-    return shortenPath(`${parsed.host}${path}${parsed.search}`);
+    return new URL(normalizeUrl(trimmed)).href;
   } catch {
-    return shortenPath(url);
+    return trimmed;
   }
+}
+
+function isAtPathRef(path: string) {
+  const trimmed = path.trim();
+  if (!trimmed) return false;
+  if (isPathLike(trimmed)) return true;
+  if (trimmed.includes("/") || trimmed.includes("\\")) return true;
+  return /\.\w{1,12}$/.test(trimmed);
 }
 
 function splitTableRow(line: string) {
@@ -167,6 +175,7 @@ function PlainInline({
   label?: string;
 }) {
   if (tone === "url") {
+    const shown = label ?? urlLabel(value);
     return (
       <button
         type="button"
@@ -174,7 +183,7 @@ function PlainInline({
         onClick={() => openChatUrl(value)}
         className={`inline-flex max-w-full min-w-0 items-center justify-start text-left font-mono text-[0.95em] ${BLUE} underline-offset-2 hover:underline`}
       >
-        <span className="block min-w-0 truncate">{label ?? urlLabel(value)}</span>
+        <span className="block min-w-0 break-all">{shown}</span>
       </button>
     );
   }
@@ -190,9 +199,17 @@ function PlainInline({
       </button>
     );
   }
+  if (tone === "slash") {
+    return (
+      <span title={value} className={`inline-block max-w-full min-w-0 truncate align-bottom font-mono text-[0.95em] ${BLUE}`}>
+        {label ?? value}
+      </span>
+    );
+  }
+  // code identifiers (`editorPath`, `openTab`) — same blue mono as paths/slash
   return (
     <span title={value} className={`inline-block max-w-full min-w-0 truncate align-bottom font-mono text-[0.95em] ${BLUE}`}>
-      {label ?? (tone === "slash" ? value : shortenPath(value))}
+      {label ?? value}
     </span>
   );
 }
@@ -239,9 +256,13 @@ function inlineNodes(text: string, keyPrefix: string, slashNames?: Set<string> |
       }
     } else if (token.startsWith("@") && token.length > 1) {
       const path = token.slice(1);
-      nodes.push(
-        <PlainInline key={key} value={path} tone="path" label={basenameOf(path)} />,
-      );
+      if (isAtPathRef(path)) {
+        nodes.push(
+          <PlainInline key={key} value={path} tone="path" label={basenameOf(path)} />,
+        );
+      } else {
+        nodes.push(token);
+      }
     } else if (token.startsWith("http") || /^(localhost|127\.0\.0\.1)/i.test(token)) {
       nodes.push(<PlainInline key={key} value={token.replace(/[),.;]+$/g, "")} tone="url" />);
     } else if (token.startsWith("/")) {
@@ -273,6 +294,20 @@ export function ChatInlineText({
     ? new Set([...slashCommands].map((name) => name.trim().toLowerCase()).filter(Boolean))
     : null;
   return <>{inlineNodes(text, "inline", names)}</>;
+}
+
+function errorsSummaryNodes(paragraph: string, keyPrefix: string): ReactNode[] | null {
+  // Agent end-of-reply signal: red label only — «Помилки:» / «Errors:»; body stays default text.
+  const match = paragraph.match(/^(Помилки|Errors)\s*:([\s\S]*)$/);
+  if (!match) return null;
+  const label = `${match[1]}:`;
+  const rest = match[2] ?? "";
+  return [
+    <span key={`${keyPrefix}-errors-label`} className="font-medium text-destructive">
+      {label}
+    </span>,
+    ...(rest ? inlineNodes(rest, keyPrefix) : []),
+  ];
 }
 
 export function ChatRichText({ text }: { text: string }) {
@@ -343,9 +378,10 @@ export function ChatRichText({ text }: { text: string }) {
         );
         continue;
       }
+      const summaryKey = `p-${i}-${p}`;
       nodes.push(
-        <p key={`p-${i}-${p}`} className="wrap-anywhere text-[15px] leading-7 text-foreground/95 whitespace-pre-wrap">
-          {inlineNodes(paragraph, `p-${i}-${p}`)}
+        <p key={summaryKey} className="wrap-anywhere text-[15px] leading-7 text-foreground/95 whitespace-pre-wrap">
+          {errorsSummaryNodes(paragraph, summaryKey) ?? inlineNodes(paragraph, summaryKey)}
         </p>,
       );
     }

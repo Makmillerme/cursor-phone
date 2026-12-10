@@ -2,8 +2,8 @@ import net from "node:net";
 
 import { publishBrowser } from "@/lib/browser-hub";
 
+// Serena dashboard :24282 intentionally omitted — MCP works without the UI; auto-open was hijacking Browser.
 const PORTS: { port: number; path: string }[] = [
-  { port: 24282, path: "/dashboard/index.html" },
   { port: 6274, path: "/" },
   { port: 6277, path: "/" },
 ];

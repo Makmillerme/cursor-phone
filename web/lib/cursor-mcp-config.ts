@@ -158,6 +158,11 @@ function withSerenaPhoneArgs(raw: Record<string, unknown>) {
     args = args.filter((_, index) => index !== dashAt && index !== dashAt + 1);
   }
   args.push("--open-web-dashboard", "False");
+  const enableAt = args.findIndex((item) => item === "--enable-web-dashboard");
+  if (enableAt >= 0) {
+    args = args.filter((_, index) => index !== enableAt && index !== enableAt + 1);
+  }
+  args.push("--enable-web-dashboard", "false");
   const changed = JSON.stringify(original) !== JSON.stringify(args);
   return changed ? { raw: { ...raw, args }, changed: true } : { raw, changed: false };
 }

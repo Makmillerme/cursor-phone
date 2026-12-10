@@ -15,7 +15,7 @@ export type TranscriptPart =
   | { id: string; kind: "notice"; text: string; tone?: "summary" };
 
 export type TranscriptMessage =
-  | { role: "user"; text: string; images?: string[]; files?: string[] }
+  | { role: "user"; id?: string; text: string; images?: string[]; files?: string[] }
   | {
       role: "assistant";
       text: string;

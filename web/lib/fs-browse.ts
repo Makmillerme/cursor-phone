@@ -7,6 +7,7 @@ import {
   crumbsForPath,
   findMountForPath,
   parentWithinSandbox,
+  shouldHideBrowseEntry,
   virtualRootListing,
   workspaceMounts,
 } from "@/lib/workspace-roots";
@@ -55,7 +56,8 @@ export async function browseAbsolute(input: string) {
         entry.isDirectory() &&
         !SKIP.has(entry.name) &&
         !entry.name.startsWith("$") &&
-        !entry.name.startsWith("."),
+        !entry.name.startsWith(".") &&
+        !shouldHideBrowseEntry(real, entry.name),
     )
     .map((entry) => ({
       name: entry.name,
@@ -91,23 +93,23 @@ export async function mutateSandbox(
     const name = cleanEntryName(rawName);
     const next = path.join(absolute, name);
     if (existsSync(next)) throw new Error("Вже існує");
-    if (!findMountForPath(next)) throw new Error("Дозволені лише Project і Download");
+    if (!findMountForPath(next)) throw new Error("Дозволені лише Project, cursormobile і Download");
     mkdirSync(next, { recursive: false });
     return { absolute: next, parent: absolute, name, kind: "dir" as const, mountId: mount.id, op };
   }
 
   if (isMountRoot(absolute)) {
-    throw new Error("Кореневі Project і Download змінювати не можна");
+    throw new Error("Кореневі Project, cursormobile і Download змінювати не можна");
   }
 
   const parent = path.dirname(absolute);
-  if (!findMountForPath(parent)) throw new Error("Дозволені лише Project і Download");
+  if (!findMountForPath(parent)) throw new Error("Дозволені лише Project, cursormobile і Download");
 
   if (op === "rename") {
     const name = cleanEntryName(rawName);
     const next = path.join(parent, name);
     if (existsSync(next)) throw new Error("Вже існує");
-    if (!findMountForPath(next)) throw new Error("Дозволені лише Project і Download");
+    if (!findMountForPath(next)) throw new Error("Дозволені лише Project, cursormobile і Download");
     renameSync(absolute, next);
     return { absolute: next, parent, name, kind: "dir" as const, mountId: mount.id, op };
   }

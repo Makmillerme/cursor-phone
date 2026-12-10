@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
 
 import { agentBin, agentBinExists } from "@/lib/runtime-config";
 import { spawnScript } from "@/lib/spawn-script";
@@ -8,6 +10,8 @@ export type AgentAuth = {
   loggedIn: boolean;
   email: string | null;
   raw: string;
+  /** false = probe failed (timeout/spawn); callers must not treat as logged out. */
+  probed: boolean;
 };
 
 export function runAgent(args: string[], options?: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }) {
@@ -54,28 +58,40 @@ export async function agentVersion() {
 
 export async function agentAuthStatus(): Promise<AgentAuth> {
   if (!agentBinExists()) {
-    return { loggedIn: false, email: null, raw: "" };
+    return { loggedIn: false, email: null, raw: "", probed: true };
   }
   try {
-    const result = await runAgent(["status"], { timeoutMs: 30_000 });
-    const raw = `${result.stdout}\n${result.stderr}`.trim();
+    const result = await runAgent(["status"], { timeoutMs: 12_000 });
+    const raw = `${result.stdout}
+${result.stderr}`.trim();
     const match = raw.match(/logged in as\s+(\S+)/i);
     const email = match?.[1] ?? null;
     const loggedIn = /logged in as/i.test(raw) && !/not logged|log in|unauthor/i.test(raw);
-    return { loggedIn: Boolean(loggedIn && email), email, raw };
+    return { loggedIn: Boolean(loggedIn && email), email, raw, probed: true };
   } catch (error) {
     return {
       loggedIn: false,
       email: null,
       raw: error instanceof Error ? error.message : String(error),
+      probed: false,
     };
   }
 }
 
 export async function agentLogout() {
-  if (!agentBinExists()) return { ok: true, raw: "agent missing" };
+  if (!agentBinExists()) return { ok: true, raw: "agent missing", auth: { loggedIn: false, email: null as string | null, raw: "" } };
+  const before = await agentAuthStatus();
+  if (!before.loggedIn) {
+    return { ok: true, raw: "already logged out", auth: before };
+  }
   const result = await runAgent(["logout"], { timeoutMs: 30_000 });
-  return { ok: result.code === 0, raw: `${result.stdout}\n${result.stderr}`.trim() };
+  const auth = await agentAuthStatus();
+  return {
+    ok: !auth.loggedIn,
+    raw: `${result.stdout}
+${result.stderr}`.trim() || before.raw,
+    auth,
+  };
 }
 
 export function installAgentCommand() {
@@ -131,32 +147,68 @@ export function startAgentLogin(onChunk: (text: string) => void) {
   if (!existsSync(bin) && !agentBinExists()) {
     return Promise.reject(new Error("Спочатку встанови Cursor CLI"));
   }
-  return new Promise<number>((resolve, reject) => {
-    const child = spawnScript(bin, ["login"], {
-      env: { ...process.env },
+  let child: ReturnType<typeof spawnScript> | null = null;
+  let settled = false;
+  const done = new Promise<number>((resolve, reject) => {
+    child = spawnScript(bin, ["login"], {
+      // Mobile opens the auth URL itself (Termux Chrome / window.open); avoid a broken host opener.
+      env: { ...process.env, BROWSER: "true", NO_OPEN_BROWSER: "1" },
       windowsHide: false,
     });
     const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error("Час входу вичерпано"));
+      child?.kill();
+      if (!settled) {
+        settled = true;
+        reject(new Error("Час входу вичерпано"));
+      }
     }, 600_000);
     child.stdout?.on("data", (chunk: Buffer) => onChunk(chunk.toString("utf8")));
     child.stderr?.on("data", (chunk: Buffer) => onChunk(chunk.toString("utf8")));
     child.on("error", (error) => {
       clearTimeout(timer);
-      reject(error);
+      if (!settled) {
+        settled = true;
+        reject(error);
+      }
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve(code ?? 1);
+      if (!settled) {
+        settled = true;
+        resolve(code ?? 1);
+      }
     });
   });
+  return {
+    done,
+    stop() {
+      child?.kill();
+    },
+  };
 }
 
 function parseBuild(text: string | null | undefined) {
   if (!text) return null;
   const match = text.match(/(\d{4}\.\d{2}\.\d{2}-[a-f0-9]+)/i);
   return match?.[1] ?? null;
+}
+
+/** Newest Cursor build under ~/.local/share/cursor-agent/versions (not Grok PATH agent). */
+function installedCursorBuild(): string | null {
+  const root = path.join(homedir(), ".local", "share", "cursor-agent", "versions");
+  if (!existsSync(root)) return null;
+  let best: string | null = null;
+  try {
+    for (const name of readdirSync(root)) {
+      const build = parseBuild(name);
+      if (!build) continue;
+      if (!existsSync(path.join(root, name, "cursor-agent"))) continue;
+      if (!best || build > best) best = build;
+    }
+  } catch {
+    return null;
+  }
+  return best;
 }
 
 export type AgentUpdateInfo = {
@@ -181,7 +233,8 @@ async function latestPublishedVersion() {
 
 export async function checkAgentUpdate(): Promise<AgentUpdateInfo> {
   const currentRaw = await agentVersion();
-  const current = parseBuild(currentRaw) ?? currentRaw;
+  // Never treat Grok/unified `--version` as Cursor build — that always false-positives vs cursor.com.
+  const current = parseBuild(currentRaw) ?? installedCursorBuild();
   let latest: string | null = null;
   try {
     latest = await latestPublishedVersion();
@@ -203,21 +256,37 @@ export async function checkAgentUpdate(): Promise<AgentUpdateInfo> {
         parseBuild(parsed.latest) ??
         parseBuild(parsed.latestVersion) ??
         parseBuild(about.stdout + about.stderr);
+      const aboutCurrent =
+        parseBuild(parsed.version) ?? parseBuild(parsed.currentVersion) ?? current;
       if (!current) {
         return {
-          current: parseBuild(parsed.version) ?? parseBuild(parsed.currentVersion) ?? current,
+          current: aboutCurrent,
           latest,
-          available: parsed.updateAvailable === true || parsed.upToDate === false,
+          // Only trust about flags when both sides are real Cursor builds.
+          available: Boolean(
+            aboutCurrent &&
+              latest &&
+              aboutCurrent !== latest &&
+              (parsed.updateAvailable === true || parsed.upToDate === false),
+          ),
         };
       }
     } catch {
       // ignore
     }
   }
+  const currentBuild = parseBuild(current) ?? current;
+  const latestBuild = parseBuild(latest) ?? latest;
   return {
-    current,
-    latest,
-    available: Boolean(latest && current && latest !== current),
+    current: currentBuild ?? currentRaw,
+    latest: latestBuild,
+    available: Boolean(
+      currentBuild &&
+        latestBuild &&
+        parseBuild(currentBuild) &&
+        parseBuild(latestBuild) &&
+        currentBuild !== latestBuild,
+    ),
   };
 }
 
@@ -266,8 +335,13 @@ export async function tryAgentUpdate(onChunk: (text: string) => void) {
   if (agentBinExists()) {
     try {
       const code = await streamProcess(agentBin(), ["update"], onChunk, { timeoutMs: 300_000 });
-      if (code === 0) return 0;
-      onChunk("\nagent update завершився з помилкою — пробую інсталер…\n");
+      if (code === 0) {
+        const after = await checkAgentUpdate().catch(() => null);
+        if (after && !after.available) return 0;
+        onChunk("\nPATH agent оновився, але Cursor build ще не актуальний — пробую інсталер…\n");
+      } else {
+        onChunk("\nagent update завершився з помилкою — пробую інсталер…\n");
+      }
     } catch {
       onChunk("\nagent update недоступний — пробую інсталер…\n");
     }

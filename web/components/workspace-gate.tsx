@@ -4,6 +4,7 @@ import {
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  AppWindowIcon,
   DownloadIcon,
   FolderIcon,
   FolderKanbanIcon,
@@ -28,7 +29,7 @@ type BrowseItem = {
   kind: "dir";
   absolute: string;
   available?: boolean;
-  mountId?: "project" | "download";
+  mountId?: "project" | "download" | "cursormobile";
   editable?: boolean;
 };
 
@@ -51,6 +52,7 @@ type EditorState =
 function iconForItem(item: BrowseItem, atRoot: boolean) {
   if (atRoot && item.mountId === "download") return DownloadIcon;
   if (atRoot && item.mountId === "project") return FolderKanbanIcon;
+  if (atRoot && item.mountId === "cursormobile") return AppWindowIcon;
   return FolderIcon;
 }
 
@@ -419,7 +421,11 @@ export function WorkspaceGate({
                         <span className="block truncate text-sm font-medium leading-5">{item.name}</span>
                         {atRoot ? (
                           <span className="block truncate text-[11px] leading-4 text-muted-foreground">
-                            {item.mountId === "project" ? t("gate.projectHint") : t("gate.downloadHint")}
+                            {item.mountId === "project"
+                              ? t("gate.projectHint")
+                              : item.mountId === "cursormobile"
+                                ? t("gate.cursormobileHint")
+                                : t("gate.downloadHint")}
                           </span>
                         ) : null}
                         {item.available === false ? (

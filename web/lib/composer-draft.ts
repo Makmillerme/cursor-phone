@@ -1,15 +1,59 @@
-/** Persist unsent composer text per workspace + thread (survives crash/reload). */
+/** Persist unsent composer text per workspace + thread (survives crash/reload/leave). */
 
 const PREFIX = "cursor-mobile:composer-draft:";
 
-function safeKey(workspace: string, threadId: string) {
-  return `${PREFIX}${encodeURIComponent(workspace.trim() || "_")}:${encodeURIComponent(threadId || "live")}`;
+/** Bind aliases for the Cursor Mobile self-dev tree. */
+const WORKSPACE_ALIASES: Record<string, string> = {
+  "/root/Project/cursormobile": "/root/cursormobile",
+  "/root/cursormobile": "/root/cursormobile",
+};
+
+export function canonicalWorkspace(workspace: string) {
+  const raw = workspace.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!raw) return "_";
+  return WORKSPACE_ALIASES[raw] ?? raw;
+}
+
+function aliasKeys(workspace: string) {
+  const canon = canonicalWorkspace(workspace);
+  const keys = new Set<string>([canon]);
+  for (const [from, to] of Object.entries(WORKSPACE_ALIASES)) {
+    if (to === canon) keys.add(from);
+  }
+  if (workspace.trim()) keys.add(workspace.trim());
+  return [...keys];
+}
+
+function storageKey(workspace: string, threadId: string) {
+  return `${PREFIX}${encodeURIComponent(canonicalWorkspace(workspace))}:${encodeURIComponent(threadId || "live")}`;
 }
 
 export function readComposerDraft(workspace: string, threadId: string): string {
   if (typeof window === "undefined" || !workspace) return "";
   try {
-    return window.localStorage.getItem(safeKey(workspace, threadId)) ?? "";
+    for (const ws of aliasKeys(workspace)) {
+      const value = window.localStorage.getItem(
+        `${PREFIX}${encodeURIComponent(ws)}:${encodeURIComponent(threadId || "live")}`,
+      );
+      if (value) {
+        // Migrate legacy alias keys onto the canonical slot.
+        if (ws !== canonicalWorkspace(workspace)) {
+          writeComposerDraft(workspace, threadId, value);
+        }
+        return value;
+      }
+    }
+    // Pre-resolve race wrote under "default" before /api/workspace returned.
+    if (canonicalWorkspace(workspace) !== "default") {
+      const orphan = window.localStorage.getItem(
+        `${PREFIX}${encodeURIComponent("default")}:${encodeURIComponent(threadId || "live")}`,
+      );
+      if (orphan) {
+        writeComposerDraft(workspace, threadId, orphan);
+        return orphan;
+      }
+    }
+    return "";
   } catch {
     return "";
   }
@@ -18,12 +62,21 @@ export function readComposerDraft(workspace: string, threadId: string): string {
 export function writeComposerDraft(workspace: string, threadId: string, text: string) {
   if (typeof window === "undefined" || !workspace) return;
   try {
-    const key = safeKey(workspace, threadId);
+    const key = storageKey(workspace, threadId);
     if (!text) {
-      window.localStorage.removeItem(key);
+      for (const ws of aliasKeys(workspace)) {
+        window.localStorage.removeItem(
+          `${PREFIX}${encodeURIComponent(ws)}:${encodeURIComponent(threadId || "live")}`,
+        );
+      }
       return;
     }
     window.localStorage.setItem(key, text);
+    // Drop stale alias copies so leave/re-enter always hits one key.
+    for (const ws of aliasKeys(workspace)) {
+      const other = `${PREFIX}${encodeURIComponent(ws)}:${encodeURIComponent(threadId || "live")}`;
+      if (other !== key) window.localStorage.removeItem(other);
+    }
   } catch {
     /* quota / private mode */
   }
