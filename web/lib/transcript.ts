@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open as fsOpen, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { TranscriptMessage, TranscriptPart, TranscriptStep } from "@/lib/chat-record";
@@ -73,13 +73,7 @@ function mergeTranscriptMessages(
   return { messages: result, changed: true };
 }
 
-async function parseMessagesFile(file: string): Promise<TranscriptMessage[] | null> {
-  let raw = "";
-  try {
-    raw = await readFile(file, "utf8");
-  } catch {
-    return null;
-  }
+async function parseMessagesFromRaw(raw: string): Promise<TranscriptMessage[]> {
   const messages: TranscriptMessage[] = [];
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
@@ -96,12 +90,17 @@ async function parseMessagesFile(file: string): Promise<TranscriptMessage[] | nu
           typeof (row as { id?: unknown }).id === "string" && (row as { id: string }).id.trim()
             ? (row as { id: string }).id.trim()
             : undefined;
+        const startedAt =
+          typeof (row as { startedAt?: unknown }).startedAt === "number"
+            ? (row as { startedAt: number }).startedAt
+            : undefined;
         messages.push({
           role: "user",
           text: row.text,
           ...(id ? { id } : {}),
           ...(images.length ? { images } : {}),
           ...(files.length ? { files } : {}),
+          ...(startedAt !== undefined ? { startedAt } : {}),
         });
       } else if (row.role === "assistant" && typeof row.text === "string") {
         const steps = Array.isArray(row.steps) ? row.steps.flatMap(readStep) : [];
@@ -133,6 +132,63 @@ async function parseMessagesFile(file: string): Promise<TranscriptMessage[] | nu
   return messages;
 }
 
+async function parseMessagesFile(file: string): Promise<TranscriptMessage[] | null> {
+  let raw = "";
+  try {
+    raw = await readFile(file, "utf8");
+  } catch {
+    return null;
+  }
+  return parseMessagesFromRaw(raw);
+}
+
+/** Bytes to scan from EOF when opening a chat with a message tail. */
+const TAIL_READ_BYTES = 768_000;
+
+export const TRANSCRIPT_OPEN_TAIL = 40;
+
+export type TranscriptPage = {
+  messages: TranscriptMessage[];
+  hasMoreOlder: boolean;
+  total: number;
+};
+
+async function readFileTailText(file: string, maxBytes: number): Promise<{ text: string; truncated: boolean } | null> {
+  try {
+    const info = await stat(file);
+    if (info.size <= maxBytes) {
+      return { text: await readFile(file, "utf8"), truncated: false };
+    }
+    const fh = await fsOpen(file, "r");
+    try {
+      const start = info.size - maxBytes;
+      const buf = Buffer.alloc(maxBytes);
+      await fh.read(buf, 0, maxBytes, start);
+      let text = buf.toString("utf8");
+      const firstNl = text.indexOf("\n");
+      if (firstNl >= 0) text = text.slice(firstNl + 1);
+      return { text, truncated: true };
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+function sliceTail(messages: TranscriptMessage[], tail: number | null | undefined): TranscriptPage {
+  const total = messages.length;
+  if (tail == null || tail <= 0 || total <= tail) {
+    return { messages, hasMoreOlder: false, total };
+  }
+  return {
+    messages: messages.slice(total - tail),
+    hasMoreOlder: true,
+    total,
+  };
+}
+
+/** Full transcript with orphan merge (edit/truncate/self-heal). */
 export async function readMessages(id: string): Promise<TranscriptMessage[] | null> {
   const primaryFile = fileFor(id);
   if (!primaryFile) return null;
@@ -147,6 +203,55 @@ export async function readMessages(id: string): Promise<TranscriptMessage[] | nu
     await rewriteMessages(id, merged.messages).catch(() => undefined);
   }
   return merged.messages.length > 0 ? merged.messages : null;
+}
+
+/** Fast open path: last N messages without full-file + orphan merge when file is large. */
+export async function readMessagesPage(id: string, tail = TRANSCRIPT_OPEN_TAIL): Promise<TranscriptPage | null> {
+  const primaryFile = fileFor(id);
+  if (!primaryFile || tail <= 0) return null;
+  const capped = Math.max(1, Math.floor(tail));
+
+  // Promote can leave turns only under no-workspace/. Fast tail must not skip that merge.
+  const orphanDir = noWorkspaceTranscriptsDir();
+  const sameBucket = path.resolve(phoneTranscriptsDir()) === path.resolve(orphanDir);
+  const orphanFile = sameBucket ? null : fileFor(id, orphanDir);
+  let orphanExists = false;
+  if (orphanFile) {
+    try {
+      await stat(orphanFile);
+      orphanExists = true;
+    } catch {
+      orphanExists = false;
+    }
+  }
+
+  try {
+    const info = await stat(primaryFile);
+    // Small files, or any orphan pending: exact full read + heal, then slice.
+    if (info.size <= TAIL_READ_BYTES || orphanExists) {
+      const all = (await readMessages(id)) ?? [];
+      if (all.length === 0) return { messages: [], hasMoreOlder: false, total: 0 };
+      return sliceTail(all, capped);
+    }
+  } catch {
+    // Missing primary — still try orphan via full merge.
+    if (orphanExists) {
+      const all = (await readMessages(id)) ?? [];
+      if (all.length === 0) return { messages: [], hasMoreOlder: false, total: 0 };
+      return sliceTail(all, capped);
+    }
+    return null;
+  }
+
+  const tip = await readFileTailText(primaryFile, TAIL_READ_BYTES);
+  if (!tip) return null;
+  const parsed = await parseMessagesFromRaw(tip.text);
+  const page = sliceTail(parsed, capped);
+  return {
+    messages: page.messages,
+    hasMoreOlder: tip.truncated || page.hasMoreOlder,
+    total: tip.truncated ? page.total + capped : page.total,
+  };
 }
 
 function readStep(item: unknown): TranscriptStep[] {
