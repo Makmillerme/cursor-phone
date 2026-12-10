@@ -207,8 +207,18 @@ export function readHostMessages(id: string): TranscriptMessage[] | null {
   );
   const messages: TranscriptMessage[] = merged.map((item) =>
     item.role === "user"
-      ? { role: "user", text: item.text }
-      : { role: "assistant", text: item.text, thought: "", steps: [] },
+      ? {
+          role: "user",
+          text: item.text,
+          ...(item.at > 0 ? { startedAt: item.at } : {}),
+        }
+      : {
+          role: "assistant",
+          text: item.text,
+          thought: "",
+          steps: [],
+          ...(item.at > 0 ? { startedAt: item.at } : {}),
+        },
   );
   cache.set(id, { stamp, messages });
   return messages;

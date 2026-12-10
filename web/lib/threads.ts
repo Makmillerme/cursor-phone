@@ -13,7 +13,7 @@ import {
   requireWorkspace,
 } from "@/lib/runtime-config";
 import { workspacePathAliases } from "@/lib/workspace-roots";
-import { readMessages, removeMessages, renameMessages, truncateMessages } from "@/lib/transcript";
+import { readMessages, readMessagesPage, removeMessages, renameMessages, TRANSCRIPT_OPEN_TAIL, truncateMessages } from "@/lib/transcript";
 
 export type Thread = {
   id: string;
@@ -23,6 +23,8 @@ export type Thread = {
   messages: TranscriptMessage[];
   /** After edit/resend: prefer phone transcript of this length over richer host. */
   conversationCut?: { keepMessages: number; at: number };
+  /** True when open used a message tail and older turns exist on disk. */
+  hasMoreOlder?: boolean;
 };
 
 function encodeCwdKey(cwd: string) {
@@ -327,7 +329,12 @@ export function invalidateThreadList(removedId?: string) {
   slot.hasValue = false;
 }
 
-export async function getThread(id: string): Promise<Thread | null> {
+export type GetThreadOptions = {
+  /** Last N messages for fast open. null = full transcript. */
+  tail?: number | null;
+};
+
+export async function getThread(id: string, options?: GetThreadOptions): Promise<Thread | null> {
   const listed = await listThreads();
   const summary = listed.find((item) => item.id === id);
   if (!summary) return null;
@@ -349,26 +356,47 @@ export async function getThread(id: string): Promise<Thread | null> {
     (value): value is string => Boolean(value),
   );
   const updatedAt = stamps.sort().at(-1) || summary.updatedAt;
+  const tail =
+    options && "tail" in options
+      ? options.tail
+      : TRANSCRIPT_OPEN_TAIL;
 
-  return attachMessages({
-    id,
-    title: title || "Новий тред",
-    updatedAt,
-    prompts,
-    messages: [],
-  });
+  return attachMessages(
+    {
+      id,
+      title: title || "Новий тред",
+      updatedAt,
+      prompts,
+      messages: [],
+    },
+    { tail },
+  );
 }
 
-async function attachMessages(thread: Thread): Promise<Thread> {
+async function attachMessages(
+  thread: Thread,
+  options?: { tail?: number | null },
+): Promise<Thread> {
+  const tail = options?.tail;
+  // Fast open: last N phone messages only (skip host merge — Mobile source of truth is phone jsonl).
+  if (tail != null && tail > 0) {
+    const page = await readMessagesPage(thread.id, tail);
+    if (page && page.messages.length > 0) {
+      return {
+        ...thread,
+        messages: page.messages,
+        hasMoreOlder: page.hasMoreOlder,
+      };
+    }
+    // Empty page — fall through to full merge (prompts / host summary).
+  }
+
   const stored = await readMessages(thread.id);
   const hosted = readHostMessages(thread.id);
-  // Edit/resend cut: never let richer host revive the truncated tail.
-  if (
-    thread.conversationCut &&
-    stored &&
-    stored.length === thread.conversationCut.keepMessages
-  ) {
-    return { ...thread, messages: stored };
+  // Edit/resend cut: phone jsonl is source of truth — never let richer host revive the truncated tail
+  // (length equality was wrong once the resend appended new turns).
+  if (thread.conversationCut) {
+    return { ...thread, messages: stored ?? [] };
   }
 
   const score = (messages: TranscriptMessage[] | null | undefined) => {

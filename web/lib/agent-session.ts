@@ -269,7 +269,8 @@ class AgentSession {
     private readonly resumeId: string | null,
     private readonly fresh = false,
   ) {
-    if (fresh) this.sessionId = randomUUID();
+    // Fresh + resumeId: keep the phone thread id, skip session/load (edit/resend reset).
+    if (fresh) this.sessionId = resumeId ?? randomUUID();
     else if (resumeId) this.sessionId = resumeId;
     this.phoneId = this.sessionId;
   }
@@ -293,6 +294,11 @@ class AgentSession {
 
   wasForked() {
     return this.forked;
+  }
+
+  /** True when this bind skipped session/load after edit/resend truncate. */
+  wasReset() {
+    return this.fresh && Boolean(this.resumeId);
   }
 
   describe() {
@@ -478,6 +484,8 @@ class AgentSession {
       throw new Error("Агент не відкрив сесію");
     }
     this.acpId = sessionId;
+    // Edit/resend reset: keep stable phone thread id; prompts use acpKey().
+    if (this.fresh && this.resumeId) return;
     this.sessionId = sessionId;
     if (localId && localId !== sessionId) rekeySession(localId, sessionId);
   }
@@ -940,6 +948,13 @@ export function dropSession(id: string) {
   if (pool.liveId === id) pool.liveId = null;
 }
 
+/** After edit/resend truncate: next acquire must session/new, not session/load. */
+const resetThreadIds = new Set<string>();
+
+export function markThreadSessionReset(id: string) {
+  if (id) resetThreadIds.add(id);
+}
+
 export async function createThread() {
   const pool = getPool();
   evictIdleSessions(pool);
@@ -972,7 +987,9 @@ export async function acquire(threadId: string | null) {
   }
 
   ensureCapacity(pool);
-  const session = new AgentSession(requested);
+  const reset = Boolean(requested && resetThreadIds.has(requested));
+  if (requested && reset) resetThreadIds.delete(requested);
+  const session = new AgentSession(requested, reset);
   if (requested) {
     pool.sessions.set(requested, session);
     return session;
