@@ -13,6 +13,8 @@ type Props = {
   className?: string;
   onChange: (value: string) => void;
   onCaret?: (caret: number) => void;
+  onFocus?: () => void;
+  onBlur?: () => void;
   onKeyDown?: (event: React.KeyboardEvent<HTMLDivElement>) => void;
   onPasteFiles?: (files: FileList) => void;
   fieldRef?: React.MutableRefObject<HTMLDivElement | null>;
@@ -180,6 +182,8 @@ export function ComposerChipsField({
   className,
   onChange,
   onCaret,
+  onFocus,
+  onBlur,
   onKeyDown,
   onPasteFiles,
   fieldRef,
@@ -236,6 +240,8 @@ export function ComposerChipsField({
         compact ? "max-h-28 min-h-12 py-2.5" : "max-h-32 min-h-12 py-3",
         className,
       )}
+      onFocus={() => onFocus?.()}
+      onBlur={() => onBlur?.()}
       onInput={() => {
         const el = localRef.current;
         if (!el) return;

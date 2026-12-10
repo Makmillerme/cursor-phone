@@ -28,6 +28,7 @@ import {
   type EditorSessionData,
 } from "@/lib/editor-session";
 import { isImagePath } from "@/lib/file-kinds";
+import { registerAppBackHandler } from "@/lib/stay-in-app-back";
 import { cn } from "@/lib/utils";
 
 type BufferState = {
@@ -73,11 +74,13 @@ function blankBuffer(loading = false): BufferState {
 export function EditorScreen({
   path,
   openRev = 0,
+  visible = true,
   onInsert,
 }: {
   path: string | null;
   /** Incremented by FileSheet/open so same path still activates the tab. */
   openRev?: number;
+  visible?: boolean;
   onInsert: (filePath: string) => void;
 }) {
   const { t } = useI18n();
@@ -98,6 +101,14 @@ export function EditorScreen({
   const [reloadToken, setReloadToken] = useState(0);
   const [sessionReady, setSessionReady] = useState(false);
   const [loadedFor, setLoadedFor] = useState<Record<string, number>>({});
+  const loadedForRef = useRef(loadedFor);
+  loadedForRef.current = loadedFor;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const pathsRef = useRef(paths);
+  pathsRef.current = paths;
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
 
   buffersRef.current = buffers;
 
@@ -116,24 +127,19 @@ export function EditorScreen({
     return lang ? [wrap, lang] : [wrap];
   }, [active]);
 
-  const persist = useCallback(
-    (next: {
-      paths?: string[];
-      active?: string | null;
-    }) => {
-      if (!workspace) return;
-      const session: EditorSessionData = {
-        paths: next.paths ?? paths,
-        active: next.active !== undefined ? next.active : active,
-        updatedAt: Date.now(),
-      };
-      if (persistTimer.current) window.clearTimeout(persistTimer.current);
-      persistTimer.current = window.setTimeout(() => {
-        writeEditorSession(workspace, session);
-      }, 200);
-    },
-    [active, paths, workspace],
-  );
+  const persist = useCallback((next: { paths?: string[]; active?: string | null }) => {
+    const root = workspaceRef.current;
+    if (!root) return;
+    const session: EditorSessionData = {
+      paths: next.paths ?? pathsRef.current,
+      active: next.active !== undefined ? next.active : activeRef.current,
+      updatedAt: Date.now(),
+    };
+    if (persistTimer.current) window.clearTimeout(persistTimer.current);
+    persistTimer.current = window.setTimeout(() => {
+      writeEditorSession(root, session);
+    }, 200);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -171,47 +177,51 @@ export function EditorScreen({
     return () => window.removeEventListener("cursor-mobile-files-restored", onRestore as EventListener);
   }, []);
 
-  const openTab = useCallback(
-    (nextPath: string, activate = true) => {
-      if (!nextPath || isImagePath(nextPath)) return;
-      setPaths((prev) => {
-        const list = prev.includes(nextPath) ? prev : [...prev, nextPath];
-        const nextActive = activate ? nextPath : active;
-        if (activate) setActive(nextPath);
-        persist({ paths: list, active: nextActive });
-        return list;
-      });
-      setBuffers((prev) => {
-        if (prev[nextPath]) return prev;
-        return { ...prev, [nextPath]: blankBuffer(true) };
-      });
-    },
-    [active, persist],
-  );
+  const openTab = useCallback((nextPath: string, activate = true) => {
+    if (!nextPath || isImagePath(nextPath)) return;
+    setPaths((prev) => {
+      const list = prev.includes(nextPath) ? prev : [...prev, nextPath];
+      const nextActive = activate ? nextPath : activeRef.current;
+      if (activate) setActive(nextPath);
+      persist({ paths: list, active: nextActive });
+      return list;
+    });
+    setBuffers((prev) => {
+      if (prev[nextPath]) return prev;
+      return { ...prev, [nextPath]: blankBuffer(true) };
+    });
+  }, [persist]);
 
+  // External opens only (FileSheet / chat). persist/openTab stay stable so switching
+  // tabs does not recreate openTab and bounce active back to the shell path prop.
   useEffect(() => {
     if (!sessionReady || !path) return;
     openTab(path, true);
-  }, [openTab, path, openRev, sessionReady]);
+  }, [path, openRev, sessionReady, openTab]);
 
   useEffect(() => {
     if (!active) return;
-    const already = loadedFor[active];
+    const already = loadedForRef.current[active];
     if (already !== undefined && already === reloadToken) {
       const buf = buffersRef.current[active];
       if (buf && !buf.loading) return;
     }
 
     let cancelled = false;
-    setBuffers((prev) => ({
-      ...prev,
-      [active]: {
-        ...(prev[active] ?? blankBuffer(true)),
-        loading: true,
-        error: null,
-        missing: false,
-      },
-    }));
+    const prior = buffersRef.current[active];
+    const keepVisible = Boolean(prior && prior.value.length > 0 && !prior.loading);
+    // First open: show loading overlay. Revisit/reload with content: keep CM painted (no blink).
+    if (!keepVisible) {
+      setBuffers((prev) => ({
+        ...prev,
+        [active]: {
+          ...(prev[active] ?? blankBuffer(true)),
+          loading: true,
+          error: null,
+          missing: false,
+        },
+      }));
+    }
 
     void fetch(`/api/files?edit=1&path=${encodeURIComponent(active)}`)
       .then(async (response) => {
@@ -278,7 +288,7 @@ export function EditorScreen({
     return () => {
       cancelled = true;
     };
-  }, [active, loadedFor, missingLabel, openFail, reloadToken]);
+  }, [active, missingLabel, openFail, reloadToken]);
 
   const savePath = useCallback(
     async (target: string) => {
@@ -388,6 +398,18 @@ export function EditorScreen({
     }
   }, [active, t]);
 
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  useEffect(() => {
+    return registerAppBackHandler(() => {
+      if (!visibleRef.current) return false;
+      const current = activeRef.current;
+      if (!current) return false;
+      closeTab(current);
+      return true;
+    });
+  }, [closeTab]);
+
   const onFabPosition = useCallback((next: EditorFabPos | null) => {
     setEditorFabPos(next);
     setFab(next);
@@ -454,21 +476,16 @@ export function EditorScreen({
       </div>
 
       <div ref={paneRef} className="relative min-h-0 flex-1 overflow-hidden">
-        {activeBuf?.loading ? (
-          <div className="absolute inset-0 z-10 flex items-center justify-center bg-background/60">
-            <Spinner />
-          </div>
-        ) : null}
         {blocked ? (
           <div className="flex h-full min-h-0 items-center justify-center px-6 text-center text-sm text-muted-foreground">
             {activeBuf?.error || (activeBuf?.binary ? t("editor.binary") : t("editor.tooBig"))}
           </div>
-        ) : (
+        ) : activeBuf && !activeBuf.loading ? (
           <div data-editor className="h-full min-h-0 overflow-hidden overscroll-contain">
             <CodeMirror
               key={active ?? "none"}
               ref={cmRef}
-              value={activeBuf?.value ?? ""}
+              value={activeBuf.value}
               height="100%"
               className="h-full"
               theme={vscodeDark}
@@ -487,6 +504,10 @@ export function EditorScreen({
                 }));
               }}
             />
+          </div>
+        ) : (
+          <div className="flex h-full min-h-0 items-center justify-center bg-background">
+            <Spinner />
           </div>
         )}
 

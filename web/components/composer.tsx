@@ -24,6 +24,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { ComposerChipsField, insertAtCaret } from "@/components/composer-chips-field";
 import { Textarea } from "@/components/ui/textarea";
+import { modelNameKey } from "@/lib/model-variant";
 
 const MAX_HEIGHT = 128;
 
@@ -177,21 +178,45 @@ export function Composer({
   const [text, setText] = useState(value);
   const [prevValue, setPrevValue] = useState(value);
   const focusedRef = useRef(false);
+  /** Restore soft keyboard after sheet close only if IME was visibly open when the sheet opened. */
+  const keepKeyboardRef = useRef(false);
+  /** Full viewport height while IME closed — innerHeight shrinks with interactive-widget/resizes-content. */
+  const viewportBaselineRef = useRef(0);
+  /** Snapshot at toolbar pointer: sheet open may resize before softKeyboardOpen() is rechecked. */
+  const imeVisibleRef = useRef(false);
   if (value !== prevValue) {
     setPrevValue(value);
-    // While focused, ignore stale deferred parent drafts; still accept clears/send resets.
-    if (!focusedRef.current || value === "" || value === text) setText(value);
+    // While focused, ignore stale deferred parent drafts; still accept clears/send
+    // and empty→restore (async draft load after remount / leave workspace).
+    if (!focusedRef.current || value === "" || value === text || !text.trim()) {
+      setText(value);
+    }
   }
   const sendEnabled = text.trim().length > 0 || photos.length > 0;
   const mode = modes.find((item) => item.id === modeId);
   const modelOption = configs.find((item) => item.id === "model");
   const effortOption = configs.find((item) => item.id === "reasoning_effort");
   const fastOption = configs.find((item) => item.id === "fast");
-  const modelChoices = (modelOption?.options ?? []).filter((item) => {
-    if (item.value === "auto" || item.value === "default") return true;
-    if (models.length === 0) return true;
-    return models.some((model) => model.id === item.value);
-  });
+  const modelChoices = (() => {
+    const seenIds = new Set<string>();
+    const seenNames = new Set<string>();
+    const rows: { value: string; name: string }[] = [];
+    for (const item of modelOption?.options ?? []) {
+      const id = item.value;
+      if (id !== "auto" && id !== "default" && models.length > 0 && !models.some((model) => model.id === id)) {
+        continue;
+      }
+      // auto/default are one picker row
+      const idKey = id === "auto" || id === "default" ? "auto" : id;
+      if (seenIds.has(idKey)) continue;
+      const nameKey = modelNameKey(item.name) || idKey;
+      if (seenNames.has(nameKey)) continue;
+      seenIds.add(idKey);
+      seenNames.add(nameKey);
+      rows.push(item);
+    }
+    return rows;
+  })();
   const modelValue =
     (values.model && modelChoices.some((item) => item.value === values.model)
       ? values.model
@@ -217,6 +242,60 @@ export function Composer({
 
   function syncCaret(next = caret) {
     setCaret(next);
+  }
+
+  function measureSoftKeyboardOpen() {
+    if (typeof window === "undefined") return false;
+    const vv = window.visualViewport;
+    if (!vv) return false;
+    // With interactive-widget:resizes-content, innerHeight tracks the keyboard, so
+    // compare against the last full-height baseline instead of innerHeight.
+    const baseline =
+      viewportBaselineRef.current ||
+      Math.max(vv.height, window.innerHeight, window.outerHeight || 0);
+    return baseline - vv.height > 120;
+  }
+
+  function focusComposerField() {
+    focusedRef.current = true;
+    const field = (compact ? areaRef.current : fieldRef.current) as HTMLElement | null;
+    field?.focus({ preventScroll: true });
+  }
+
+  function blurComposerField() {
+    focusedRef.current = false;
+    keepKeyboardRef.current = false;
+    imeVisibleRef.current = false;
+    const field = (compact ? areaRef.current : fieldRef.current) as HTMLElement | null;
+    field?.blur();
+  }
+
+  function preserveKeyboardOnToolbarPointer(event: { preventDefault(): void }) {
+    // Composer panel (mode / model / attach): keep IME only when it is already visible.
+    if (!focusedRef.current) return;
+    const open = measureSoftKeyboardOpen();
+    imeVisibleRef.current = open;
+    if (open) event.preventDefault();
+  }
+
+  function onComposerSheetOpenChange(setOpen: (open: boolean) => void) {
+    return (open: boolean) => {
+      if (open) {
+        const keep =
+          focusedRef.current && (imeVisibleRef.current || measureSoftKeyboardOpen());
+        keepKeyboardRef.current = keep;
+        imeVisibleRef.current = keep;
+        // Composer panel must not open the IME when it was closed.
+        if (!keep) blurComposerField();
+      }
+      setOpen(open);
+      // Refocus only via onCloseAutoFocus — avoid double focus / KB flicker on close.
+    };
+  }
+
+  function keepComposerFocusOnClose(event: Event) {
+    event.preventDefault();
+    if (keepKeyboardRef.current) focusComposerField();
   }
 
   function commitText(next: string) {
@@ -272,6 +351,29 @@ export function Composer({
     setMenuDismissed(false);
   }, [slashAt?.start, slashAt?.query]);
 
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const syncBaseline = () => {
+      const tall = Math.max(vv.height, window.innerHeight);
+      // Grow baseline when IME is closed (unfocused or viewport recovered).
+      if (!focusedRef.current || tall >= viewportBaselineRef.current - 40) {
+        viewportBaselineRef.current = Math.max(viewportBaselineRef.current, tall);
+      }
+      if (focusedRef.current) {
+        imeVisibleRef.current = measureSoftKeyboardOpen();
+      }
+    };
+    viewportBaselineRef.current = Math.max(vv.height, window.innerHeight);
+    syncBaseline();
+    vv.addEventListener("resize", syncBaseline);
+    window.addEventListener("resize", syncBaseline);
+    return () => {
+      vv.removeEventListener("resize", syncBaseline);
+      window.removeEventListener("resize", syncBaseline);
+    };
+  }, []);
+
   
 
   return (
@@ -288,6 +390,8 @@ export function Composer({
         if (!(submitter instanceof HTMLButtonElement)) return;
         if (submitter.dataset.send !== "true") return;
         onSubmit();
+        // Dismiss soft keyboard after send — do not reopen.
+        blurComposerField();
       }}
     >
       {showMenu ? (
@@ -300,7 +404,8 @@ export function Composer({
                   type="button"
                   variant="ghost"
                   className="h-9 w-full min-w-0 justify-start gap-2 rounded-none border-b border-border/40 px-2.5 last:border-b-0"
-                  onPointerDown={(event) => event.preventDefault()}
+                  tabIndex={-1}
+              onPointerDown={preserveKeyboardOnToolbarPointer}
                   onClick={() => applySlashPick(item)}
                 >
                   <span className="min-w-0 flex-1 truncate text-left font-mono text-[13px]">
@@ -324,7 +429,7 @@ export function Composer({
         className={cn(
           compact
             ? "flex min-w-0 flex-col gap-2"
-            : "rounded-2xl border border-border/70 bg-background p-1.5",
+            : "flex min-w-0 flex-col gap-2 rounded-2xl border border-border/70 bg-background p-1.5",
         )}
       >
       {photos.length > 0 ? (
@@ -381,9 +486,13 @@ export function Composer({
           onKeyUp={(event) => syncCaret(event.currentTarget.selectionStart)}
           onFocus={() => {
             focusedRef.current = true;
+            requestAnimationFrame(() => {
+              imeVisibleRef.current = measureSoftKeyboardOpen();
+            });
           }}
           onBlur={() => {
             focusedRef.current = false;
+            imeVisibleRef.current = false;
             setMenuDismissed(true);
           }}
           onKeyDown={(event) => {
@@ -437,8 +546,18 @@ export function Composer({
           commandNames={commandNames}
           placeholder={placeholder}
           onChange={(next) => {
-            focusedRef.current = true;
             commitText(next);
+          }}
+          onFocus={() => {
+            focusedRef.current = true;
+            requestAnimationFrame(() => {
+              imeVisibleRef.current = measureSoftKeyboardOpen();
+            });
+          }}
+          onBlur={() => {
+            focusedRef.current = false;
+            imeVisibleRef.current = false;
+            setMenuDismissed(true);
           }}
           onCaret={(pos) => setCaret(pos)}
           onKeyDown={(event) => {
@@ -457,18 +576,30 @@ export function Composer({
           className="rounded-xl border-0 bg-transparent shadow-none"
         />
       )}
-      <div className={cn("flex min-w-0 flex-wrap items-center gap-1.5", compact ? "pt-0.5" : "px-0.5 pb-0.5")}>
+      <div className={cn("flex min-w-0 flex-wrap items-center gap-1.5", compact ? "pt-0.5" : "px-0.5 pt-1.5 pb-0.5")}>
         <Sheet
           open={modeOpen}
-          onOpenChange={setModeOpen}
+          onOpenChange={onComposerSheetOpenChange(setModeOpen)}
         >
           <SheetTrigger asChild>
-            <Button type="button" variant="outline" className={cn("shrink-0", compact ? "h-9 px-2.5 text-xs" : "h-11")}>
+            <Button
+              type="button"
+              variant="outline"
+              className={cn("shrink-0", compact ? "h-9 px-2.5 text-xs" : "h-11")}
+              tabIndex={-1}
+              onPointerDown={preserveKeyboardOnToolbarPointer}
+            >
               {mode?.label ?? t("mode.agent")}
               <ChevronDownIcon />
             </Button>
           </SheetTrigger>
-          <SheetContent side="bottom" className="max-h-[70dvh] gap-3 overflow-y-auto px-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+          <SheetContent
+            side="bottom"
+            data-composer-sheet=""
+            onOpenAutoFocus={(event) => event.preventDefault()}
+            onCloseAutoFocus={keepComposerFocusOnClose}
+            className="max-h-[70dvh] gap-3 overflow-y-auto px-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
+          >
             <SheetHeader>
               <SheetTitle>{t("mode.title")}</SheetTitle>
             </SheetHeader>
@@ -479,6 +610,8 @@ export function Composer({
                   type="button"
                   variant={item.id === modeId ? "secondary" : "ghost"}
                   className="h-11 justify-start"
+                  tabIndex={-1}
+                  onPointerDown={preserveKeyboardOnToolbarPointer}
                   onClick={() => {
                     onMode(item.id);
                     setModeOpen(false);
@@ -492,15 +625,27 @@ export function Composer({
         </Sheet>
         <Sheet
           open={modelOpen}
-          onOpenChange={setModelOpen}
+          onOpenChange={onComposerSheetOpenChange(setModelOpen)}
         >
           <SheetTrigger asChild>
-            <Button type="button" variant="ghost" className={cn("min-w-0 flex-1 justify-start px-2", compact ? "h-9 text-xs" : "h-11")}>
+            <Button
+              type="button"
+              variant="ghost"
+              className={cn("min-w-0 flex-1 justify-start px-2", compact ? "h-9 text-xs" : "h-11")}
+              tabIndex={-1}
+              onPointerDown={preserveKeyboardOnToolbarPointer}
+            >
               <span className="truncate">{modelLabel}</span>
               <ChevronDownIcon />
             </Button>
           </SheetTrigger>
-          <SheetContent side="bottom" className="max-h-[70dvh] gap-3 overflow-y-auto px-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+          <SheetContent
+            side="bottom"
+            data-composer-sheet=""
+            onOpenAutoFocus={(event) => event.preventDefault()}
+            onCloseAutoFocus={keepComposerFocusOnClose}
+            className="max-h-[70dvh] gap-3 overflow-y-auto px-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
+          >
             <SheetTitle className="sr-only">{t("composer.model")}</SheetTitle>
             {effortOption && effortOption.options.length > 0 ? (
               <div className="flex flex-col gap-1">
@@ -511,6 +656,8 @@ export function Composer({
                     type="button"
                     variant={item.value === effortValue ? "secondary" : "ghost"}
                     className="h-11 justify-start"
+                    tabIndex={-1}
+                    onPointerDown={preserveKeyboardOnToolbarPointer}
                     onClick={() => onConfig("reasoning_effort", item.value)}
                   >
                     {effortLabel(item.value, t) || item.name}
@@ -542,6 +689,8 @@ export function Composer({
                     type="button"
                     variant={item.value === modelValue ? "secondary" : "ghost"}
                     className="h-11 justify-start"
+                    tabIndex={-1}
+                    onPointerDown={preserveKeyboardOnToolbarPointer}
                     onClick={() => {
                       onConfig("model", item.value);
                       setModelOpen(false);
@@ -554,14 +703,15 @@ export function Composer({
             ) : null}
           </SheetContent>
         </Sheet>
-        <Sheet open={attachOpen} onOpenChange={setAttachOpen}>
+        <Sheet open={attachOpen} onOpenChange={onComposerSheetOpenChange(setAttachOpen)}>
           <SheetTrigger asChild>
             <Button
               type="button"
               variant="outline"
               size="icon"
               className={cn("shrink-0", compact ? "size-9" : "size-11")}
-              disabled={busy}
+              tabIndex={-1}
+              onPointerDown={preserveKeyboardOnToolbarPointer}
             >
               <PaperclipIcon />
               <span className="sr-only">{t("composer.addPhoto")}</span>
@@ -569,6 +719,9 @@ export function Composer({
           </SheetTrigger>
           <SheetContent
             side="bottom"
+            data-composer-sheet=""
+            onOpenAutoFocus={(event) => event.preventDefault()}
+            onCloseAutoFocus={keepComposerFocusOnClose}
             className="gap-3 px-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
           >
             <SheetTitle className="sr-only">{t("composer.addPhoto")}</SheetTitle>
@@ -577,7 +730,8 @@ export function Composer({
                 type="button"
                 variant="secondary"
                 className="h-16 flex-col gap-1.5 text-sm"
-                disabled={busy}
+                tabIndex={-1}
+                onPointerDown={preserveKeyboardOnToolbarPointer}
                 onClick={() => galleryRef.current?.click()}
               >
                 <ImageIcon className="size-6" />
@@ -587,7 +741,8 @@ export function Composer({
                 type="button"
                 variant="secondary"
                 className="h-16 flex-col gap-1.5 text-sm"
-                disabled={busy}
+                tabIndex={-1}
+                onPointerDown={preserveKeyboardOnToolbarPointer}
                 onClick={() => filesRef.current?.click()}
               >
                 <FileIcon className="size-6" />
@@ -606,7 +761,9 @@ export function Composer({
             const files = event.target.files;
             if (files && files.length > 0) onAttach(files);
             event.target.value = "";
+            keepKeyboardRef.current = false;
             setAttachOpen(false);
+            blurComposerField();
           }}
         />
         <input
@@ -618,16 +775,33 @@ export function Composer({
             const files = event.target.files;
             if (files && files.length > 0) onAttach(files);
             event.target.value = "";
+            keepKeyboardRef.current = false;
             setAttachOpen(false);
+            blurComposerField();
           }}
         />
         {busy ? (
-          <Button type="button" size="icon" className={cn("shrink-0", compact ? "size-9" : "size-11")} onClick={onStop}>
+          <Button
+            type="button"
+            size="icon"
+            className={cn("shrink-0", compact ? "size-9" : "size-11")}
+            tabIndex={-1}
+              onPointerDown={preserveKeyboardOnToolbarPointer}
+            onClick={onStop}
+          >
             <SquareIcon className="size-4" />
             <span className="sr-only">{t("chat.stop")}</span>
           </Button>
         ) : (
-          <Button type="submit" data-send="true" size="icon" className={cn("shrink-0", compact ? "size-9" : "size-11")} disabled={!sendEnabled}>
+          <Button
+            type="submit"
+            data-send="true"
+            size="icon"
+            className={cn("shrink-0", compact ? "size-9" : "size-11")}
+            disabled={!sendEnabled}
+            tabIndex={-1}
+              onPointerDown={preserveKeyboardOnToolbarPointer}
+          >
             {icon}
             <span className="sr-only">{label}</span>
           </Button>

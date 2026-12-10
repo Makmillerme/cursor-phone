@@ -308,9 +308,12 @@ function DirNode({
     } else {
       setLoading(true);
     }
-    void loadDir(path, true)
+    // Soft refresh when cached (no blank); force only on first expand without cache.
+    void loadDir(path, !cached)
       .then((body) => setDir(body))
-      .catch(() => toast.error(t("files.openItemFail")))
+      .catch(() => {
+        if (!cached) toast.error(t("files.openItemFail"));
+      })
       .finally(() => setLoading(false));
   }, [expanded, path, t]);
 
@@ -466,7 +469,7 @@ export function FileSheet({
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [root, setRoot] = useState<CachedDirectory | null>(() => peekDir(""));
-  const [loading, setLoading] = useState(!peekDir(""));
+  const [loading, setLoading] = useState(() => !peekDir(""));
   const [selectedPath, setSelectedPath] = useState("");
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [workspaceKey, setWorkspaceKey] = useState("");
@@ -556,7 +559,8 @@ export function FileSheet({
 
   useEffect(() => {
     if (!open) return;
-    void refreshCachedDirs();
+    // Prefer cached tree on open — background soft refresh, not a forced blank reload.
+    void loadRoot(false).catch(() => undefined);
     void refreshGitStatus();
     const timer = setInterval(() => {
       void refreshCachedDirs();

@@ -127,8 +127,8 @@ const ChatMessageList = memo(function ChatMessageList({
                 {message.images.length > 0 ? (
                   <div
                     data-h-scroll
-                    className="ml-auto flex w-max max-w-full min-w-0 flex-nowrap gap-2 overflow-x-auto overscroll-x-contain touch-pan-x [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-                    style={{ touchAction: "pan-x" }}
+                    className="ml-auto flex w-max max-w-full min-w-0 flex-nowrap gap-2 overflow-x-auto overscroll-x-contain [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                    style={{ touchAction: "pan-x pan-y" }}
                   >
                     {message.images.map((src, imageIndex) => (
                       <div
@@ -158,10 +158,8 @@ const ChatMessageList = memo(function ChatMessageList({
                 {message.images.length > 0 ? (
                   <div
                     data-h-scroll
-                    className="ml-auto flex w-max max-w-full min-w-0 flex-nowrap gap-2 overflow-x-auto overscroll-x-contain touch-pan-x [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-                    style={{ touchAction: "pan-x" }}
-                    onTouchStart={(event) => event.stopPropagation()}
-                    onTouchMove={(event) => event.stopPropagation()}
+                    className="ml-auto flex w-max max-w-full min-w-0 flex-nowrap gap-2 overflow-x-auto overscroll-x-contain [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                    style={{ touchAction: "pan-x pan-y" }}
                   >
                     {message.images.map((src, imageIndex) => (
                       <button
@@ -184,7 +182,8 @@ const ChatMessageList = memo(function ChatMessageList({
                 {message.files.length > 0 ? (
                   <div
                     data-h-scroll
-                    className="ml-auto flex w-max max-w-full min-w-0 flex-nowrap gap-1 overflow-x-auto overscroll-x-contain touch-pan-x [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                    className="ml-auto flex w-max max-w-full min-w-0 flex-nowrap gap-1 overflow-x-auto overscroll-x-contain [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                    style={{ touchAction: "pan-x pan-y" }}
                   >
                     {message.files.map((name) => (
                       <Badge key={name} variant="secondary" className="max-w-40 shrink-0 gap-1">
@@ -580,6 +579,9 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
             onPlanDone={clearPlan}
             onPlanBuild={() => {
               buildPlan({ path: planPrompt?.relative });
+              // Build prompt always appends at thread end (runPrompt / queue), not beside the mid-chat card.
+              jumpToBottom();
+              requestAnimationFrame(() => jumpToBottom());
             }}
           />
         </div>
@@ -631,7 +633,12 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
               type="button"
               size="sm"
               variant="outline"
+              tabIndex={-1}
               className="pointer-events-auto gap-1 rounded-full border-border/50 bg-background/80 text-foreground shadow-md backdrop-blur-md hover:bg-background/90"
+              onPointerDown={(event) => {
+                // Keep soft keyboard / composer focus — only scroll the transcript.
+                event.preventDefault();
+              }}
               onClick={jumpToBottom}
             >
               <ArrowDownIcon className="size-3.5" />
