@@ -3,9 +3,18 @@ import { deleteThread, getThread, listThreads } from "@/lib/threads";
 
 export async function GET(request: Request) {
   try {
-    const id = new URL(request.url).searchParams.get("id");
+    const url = new URL(request.url);
+    const id = url.searchParams.get("id");
     if (id) {
-      const thread = await getThread(id);
+      const full = url.searchParams.get("full") === "1";
+      const rawTail = url.searchParams.get("tail");
+      const parsedTail = rawTail != null && rawTail !== "" ? Number(rawTail) : undefined;
+      const tail = full
+        ? null
+        : Number.isFinite(parsedTail) && (parsedTail as number) > 0
+          ? Math.floor(parsedTail as number)
+          : undefined;
+      const thread = await getThread(id, tail === undefined && !full ? undefined : { tail: tail ?? null });
       if (!thread) return Response.json({ error: "Немає треду" }, { status: 404 });
       return Response.json({ thread }, { headers: { "Cache-Control": "no-store" } });
     }

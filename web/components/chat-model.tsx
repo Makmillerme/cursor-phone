@@ -101,7 +101,7 @@ function patchAssistant(
   });
 }
 
-type UserMessage = { id: string; role: "user"; text: string; images: string[]; files: string[] };
+type UserMessage = { id: string; role: "user"; text: string; images: string[]; files: string[]; startedAt?: number };
 
 export type ChatMessage = Assistant | UserMessage;
 
@@ -178,6 +178,10 @@ type ThreadView = {
   queue: QueuedPrompt[];
   /** Bumped on edit/resend truncate so mergeReplay will not restore the cut tail. */
   messagesRevision?: number;
+  /** Older transcript turns exist beyond the open tail. */
+  hasMoreOlder?: boolean;
+  /** Server updatedAt from last successful hydrate. */
+  hydratedUpdatedAt?: string;
 };
 
 export type QueuedPrompt = {
@@ -256,7 +260,9 @@ type ChatModel = {
   openThread: (id: string, prompts: string[], replay?: TranscriptMessage[]) => void;
   createThread: () => Promise<void>;
   removeThread: (id: string) => Promise<void>;
-  hydrateActive: () => Promise<void>;
+  hydrateActive: (opts?: { full?: boolean; force?: boolean }) => Promise<void>;
+  hasMoreOlder: boolean;
+  loadEarlierMessages: () => Promise<void>;
   askPrompt: AcpAskPrompt | null;
   planPrompt: AcpPlanPrompt | null;
   permissionPrompt: AcpPermissionPrompt | null;
@@ -508,12 +514,15 @@ function messageFrom(row: TranscriptMessage): ChatMessage {
   if (row.role === "user") {
     const stable =
       typeof row.id === "string" && row.id.trim().length > 0 ? row.id.trim() : crypto.randomUUID();
+    const startedAt =
+      "startedAt" in row && typeof row.startedAt === "number" ? row.startedAt : undefined;
     return {
       id: stable,
       role: "user",
       text: row.text,
       images: Array.isArray(row.images) ? row.images.filter((v) => typeof v === "string") : [],
       files: Array.isArray(row.files) ? row.files.filter((v) => typeof v === "string") : [],
+      ...(startedAt !== undefined ? { startedAt } : {}),
     };
   }
   const parts = finalizeToolParts(
@@ -1028,20 +1037,40 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     });
   }
 
-  const hydrateActive = useCallback(async () => {
+  const hydrateActive = useCallback(async (opts?: { full?: boolean; force?: boolean }) => {
     const id = activeRef.current;
     if (!id || id === LIVE) return;
     try {
-      const response = await fetch(`/api/threads?id=${encodeURIComponent(id)}`, { cache: "no-store" });
+      const query = opts?.full
+        ? `id=${encodeURIComponent(id)}&full=1`
+        : `id=${encodeURIComponent(id)}&tail=40`;
+      const response = await fetch(`/api/threads?${query}`, { cache: "no-store" });
       if (!response.ok) return;
       const body = (await response.json()) as {
-        thread?: { prompts?: string[]; messages?: TranscriptMessage[] };
+        thread?: {
+          prompts?: string[];
+          messages?: TranscriptMessage[];
+          updatedAt?: string;
+          hasMoreOlder?: boolean;
+        };
       };
       const prompts = body.thread?.prompts ?? [];
       const replay = (body.thread?.messages ?? []) as TranscriptMessage[];
+      const updatedAt = typeof body.thread?.updatedAt === "string" ? body.thread.updatedAt : "";
+      const hasMoreOlder = Boolean(body.thread?.hasMoreOlder) && !opts?.full;
       if (replay.length === 0 && prompts.length === 0) return;
       setThreads((current) => {
         const view = current[id];
+        if (
+          !opts?.force &&
+          !opts?.full &&
+          view &&
+          view.messages.length > 0 &&
+          updatedAt &&
+          view.hydratedUpdatedAt === updatedAt
+        ) {
+          return current;
+        }
         const keepDraft =
           (view?.draft?.trim() ? view.draft : "") ||
           draftRef.current.trim() ||
@@ -1053,24 +1082,45 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
           // fresh() starts with draft:"" — must not wipe composer while loading messages.
           return {
             ...current,
-            [id]: { ...fresh(prompts, replay), draft: keepDraft, photos: keepPhotos },
+            [id]: {
+              ...fresh(prompts, replay),
+              draft: keepDraft,
+              photos: keepPhotos,
+              hasMoreOlder,
+              hydratedUpdatedAt: updatedAt || view?.hydratedUpdatedAt,
+            },
           };
         }
         const next = mergeReplay(view, replay);
-        if (next === view) return current;
+        const merged = {
+          ...next,
+          draft: next.draft.trim() ? next.draft : keepDraft,
+          photos: next.photos?.length ? next.photos : keepPhotos,
+          hasMoreOlder: opts?.full ? false : hasMoreOlder || Boolean(next.hasMoreOlder),
+          hydratedUpdatedAt: updatedAt || next.hydratedUpdatedAt,
+        };
+        if (
+          merged === view ||
+          (next === view &&
+            merged.hasMoreOlder === view.hasMoreOlder &&
+            merged.hydratedUpdatedAt === view.hydratedUpdatedAt &&
+            merged.draft === view.draft)
+        ) {
+          return current;
+        }
         return {
           ...current,
-          [id]: {
-            ...next,
-            draft: next.draft.trim() ? next.draft : keepDraft,
-            photos: next.photos?.length ? next.photos : keepPhotos,
-          },
+          [id]: merged,
         };
       });
     } catch {
       return;
     }
   }, []);
+
+  const loadEarlierMessages = useCallback(async () => {
+    await hydrateActive({ full: true, force: true });
+  }, [hydrateActive]);
 
   async function removeThread(id: string) {
     const response = await fetch("/api/threads", {
@@ -1167,8 +1217,9 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
           workspaceKeyRef.current = workspace;
           // openThread restores composer draft for this id (fresh() alone wiped it).
           openThread(pick.id, pick.prompts, (pick.messages ?? []) as TranscriptMessage[]);
-          await hydrateActive();
-          await loadOptions();
+          // Do not block UI on full hydrate — tail loads in background.
+          void hydrateActive();
+          void loadOptions();
           return;
         }
         // Empty workspace: create first thread only when entering via launcher/picker.
@@ -1190,27 +1241,36 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
 
   useEffect(() => {
     const timer = setInterval(() => {
-      void hydrateActive();
       void loadThreads(true)
         .then((rows) => {
           const remote = rows.find((thread) => thread.id === activeRef.current);
           if (!remote) return;
+          const view = threadsRef.current[remote.id];
+          const stampOk =
+            Boolean(view?.hydratedUpdatedAt) && view!.hydratedUpdatedAt === remote.updatedAt;
+          if (!stampOk) void hydrateActive();
           setThreads((current) => {
-            const view = current[remote.id];
-            if (!view) return current;
-            const known = view.messages.filter((message) => message.role === "user").map((message) => message.text);
+            const live = current[remote.id];
+            if (!live) return current;
+            const known = live.messages
+              .filter((message) => message.role === "user")
+              .map((message) => message.text);
             if (remote.prompts.length <= known.length) return current;
-            const samePrefix = remote.prompts.slice(0, known.length).every((prompt, index) => prompt === known[index]);
+            const samePrefix = remote.prompts
+              .slice(0, known.length)
+              .every((prompt, index) => prompt === known[index]);
             if (!samePrefix) return current;
             const added = remote.prompts.slice(known.length).map((text) => ({
               id: crypto.randomUUID(),
               role: "user" as const,
               text,
-              images: [] as string[], files: [] as string[],
+              images: [] as string[],
+              files: [] as string[],
+              startedAt: Date.now(),
             }));
             return {
               ...current,
-              [remote.id]: { ...view, messages: [...view.messages, ...added] },
+              [remote.id]: { ...live, messages: [...live.messages, ...added] },
             };
           });
         })
@@ -1283,7 +1343,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       busy: true,
       messages: [
         ...thread.messages,
-        { id: userMessageId, role: "user", text, images: photos.filter((photo) => photo.src).map((photo) => photo.src), files: photos.filter((photo) => !photo.src).map((photo) => photo.name) },
+        { id: userMessageId, role: "user", text, images: photos.filter((photo) => photo.src).map((photo) => photo.src), files: photos.filter((photo) => !photo.src).map((photo) => photo.name), startedAt: Date.now() },
         {
           id: assistantId,
           role: "assistant",
@@ -1700,6 +1760,23 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     const keepUserTurns = view.messages
       .slice(0, index)
       .filter((message) => message.role === "user").length;
+    // Truncate UI immediately so regenerate is visible while the server resets ACP.
+    patch(edit.origin, (thread) => {
+      const at = thread.messages.findIndex((message) => message.id === edit.messageId);
+      if (at < 0) return thread;
+      return {
+        ...thread,
+        modeId: edit.modeId,
+        config: edit.config,
+        draft: "",
+        photos: [],
+        command: null,
+        queue: [],
+        busy: false,
+        messagesRevision: (thread.messagesRevision ?? 0) + 1,
+        messages: thread.messages.slice(0, at),
+      };
+    });
     if (edit.origin !== LIVE && /^[0-9a-f-]{36}$/i.test(edit.origin)) {
       try {
         const response = await fetch("/api/chat/truncate", {
@@ -1720,22 +1797,6 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
         return;
       }
     }
-    patch(edit.origin, (thread) => {
-      const at = thread.messages.findIndex((message) => message.id === edit.messageId);
-      if (at < 0) return thread;
-      return {
-        ...thread,
-        modeId: edit.modeId,
-        config: edit.config,
-        draft: "",
-        photos: [],
-        command: null,
-        queue: [],
-        busy: false,
-        messagesRevision: (thread.messagesRevision ?? 0) + 1,
-        messages: thread.messages.slice(0, at),
-      };
-    });
     runPrompt({
       origin: edit.origin,
       text: edit.text,
@@ -1768,6 +1829,14 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ threadId: origin === LIVE ? undefined : origin }),
       }).catch(() => undefined);
+      // If the in-flight stream never settles, still apply the edit.
+      window.setTimeout(() => {
+        const pending = pendingEditRef.current;
+        if (!pending || pending.messageId !== messageId || pending.origin !== origin) return;
+        pendingEditRef.current = null;
+        busyRef.current.delete(origin);
+        void applyEditAndRun(pending);
+      }, 2000);
       return;
     }
     pendingEditRef.current = null;
@@ -1959,6 +2028,8 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     createThread,
     removeThread,
     hydrateActive,
+    hasMoreOlder: Boolean(active.hasMoreOlder),
+    loadEarlierMessages,
     askPrompt,
     planPrompt,
     permissionPrompt,

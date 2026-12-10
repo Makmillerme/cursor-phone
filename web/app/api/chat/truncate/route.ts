@@ -1,4 +1,4 @@
-import { dropSession, interruptSession } from "@/lib/agent-session";
+import { dropSession, markThreadSessionReset } from "@/lib/agent-session";
 import { truncateThreadHistory } from "@/lib/threads";
 
 export async function POST(request: Request) {
@@ -24,8 +24,9 @@ export async function POST(request: Request) {
         ? Math.max(0, Math.floor(body.keepUserTurns))
         : 0;
 
-    await interruptSession(threadId).catch(() => undefined);
+    // Drop immediately — do not wait up to 10s on interrupt; next acquire must be fresh ACP.
     dropSession(threadId);
+    markThreadSessionReset(threadId);
     await truncateThreadHistory(threadId, keepUserTurns, keepMessages);
 
     return Response.json({ ok: true, keepMessages, keepUserTurns });

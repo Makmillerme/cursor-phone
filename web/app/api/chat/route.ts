@@ -9,7 +9,7 @@ import {
 } from "@/lib/assistant-parts";
 import type { PromptFile } from "@/lib/prompt-files";
 import { readSlashCatalog, skillPrompt } from "@/lib/slash-catalog";
-import { appendMessages } from "@/lib/transcript";
+import { appendMessages, readMessages } from "@/lib/transcript";
 
 const MAX_ATTACHMENTS = 5;
 const MAX_IMAGE_DATA = 2_000_000;
@@ -214,6 +214,27 @@ export async function POST(request: Request) {
         await session.ready();
         threadId = session.currentId();
         publish({ type: "session", id: session.currentId(), forked: session.wasForked() });
+        // After edit/resend reset, ACP has no history - seed prior phone turns as context.
+        let promptText = agentText;
+        if (session.wasReset()) {
+          const prior = (await readMessages(session.currentId()).catch(() => null)) ?? [];
+          const lines: string[] = [];
+          const nl = String.fromCharCode(10);
+          for (const message of prior) {
+            const body = (message.text || "").trim();
+            if (!body) continue;
+            if (message.role === "user") lines.push("User:" + nl + body);
+            else if (message.role === "assistant") lines.push("Assistant:" + nl + body.slice(0, 6000));
+          }
+          if (lines.length > 0) {
+            promptText = [
+              "[Earlier conversation in this thread - continue from here. Regenerate a fresh answer to the next user message; do not assume you already answered it.]",
+              lines.join(nl + nl),
+              "[Next user message]",
+              agentText,
+            ].join(nl + nl);
+          }
+        }
         // Persist user before prompt so promote/kill cannot orphan the turn in prompts[] only.
         await appendMessages(session.currentId(), [
           {
@@ -222,10 +243,11 @@ export async function POST(request: Request) {
             text: text || (files.length ? "файл" : images.length ? "фото" : ""),
             images: images.map((image) => `data:${image.mimeType};base64,${image.data}`),
             files: files.map((file) => file.name),
+            startedAt,
           },
         ]).catch(() => undefined);
         await session.prompt(
-          { text: agentText, images, files, modeId, config, ...(turnId ? { turnId } : {}) },
+          { text: promptText, images, files, modeId, config, ...(turnId ? { turnId } : {}) },
           publish,
         );
       } catch (error) {
