@@ -12,7 +12,6 @@ import { FileSheet } from "@/components/file-sheet";
 import { ImagePreviewDialog } from "@/components/image-preview-dialog";
 import { ProjectLauncher } from "@/components/project-launcher";
 import { SettingsSheet } from "@/components/settings-sheet";
-import { SetupWizard } from "@/components/setup-wizard";
 import { TerminalScreen } from "@/components/terminal-screen";
 import { ThreadSheet } from "@/components/thread-sheet";
 import { WorkspaceGate } from "@/components/workspace-gate";
@@ -23,8 +22,9 @@ import { openInBrowser } from "@/lib/browser-open";
 import { installClientLog } from "@/lib/client-log";
 import { isImagePath } from "@/lib/file-kinds";
 import { prefetchSheets, resetSheetData } from "@/lib/sheet-data";
+import { installStayInAppBack, registerAppBackHandler } from "@/lib/stay-in-app-back";
 
-type Phase = "loading" | "setup" | "launcher" | "pick" | "workspace";
+type Phase = "loading" | "launcher" | "pick" | "workspace";
 
 function unlockPointer() {
   document.body.style.removeProperty("pointer-events");
@@ -93,6 +93,17 @@ function Shell({
   }, []);
 
   useEffect(() => {
+    // System Back never switches main tabs — only explicit TabsTrigger taps do.
+    return registerAppBackHandler(() => {
+      if (imagePath) {
+        setImagePath(null);
+        return true;
+      }
+      return false;
+    });
+  }, [imagePath]);
+
+  useEffect(() => {
     // Block iOS/Android pinch-zoom gestures on the app shell.
     const preventZoom = (event: Event) => {
       event.preventDefault();
@@ -149,6 +160,8 @@ function Shell({
         const open = el.hasAttribute("data-open") || el.getAttribute("data-state") === "open";
         if (!open) continue;
         openedSheet = true;
+        // Composer mode/model/attach sheets keep the soft keyboard (draft stays focused).
+        if (el.hasAttribute("data-composer-sheet")) continue;
         const active = document.activeElement;
         if (active instanceof HTMLElement && active.closest(".composer")) active.blur();
       }
@@ -356,7 +369,7 @@ function Shell({
             }
           >
             <TabErrorBoundary name="browser" label={t("nav.browser")}>
-              <BrowserScreen onReveal={revealBrowser} />
+              <BrowserScreen onReveal={revealBrowser} visible={tab === "browser"} />
             </TabErrorBoundary>
           </div>
           {sawCode ? (
@@ -368,7 +381,7 @@ function Shell({
               }
             >
               <TabErrorBoundary name="code" label={t("nav.code")}>
-                <EditorScreen path={editorPath} openRev={editorOpenRev} onInsert={insertIntoChat} />
+                <EditorScreen path={editorPath} openRev={editorOpenRev} visible={tab === "code"} onInsert={insertIntoChat} />
               </TabErrorBoundary>
             </div>
           ) : null}
@@ -389,11 +402,44 @@ export function PhoneShell() {
   const [phase, setPhase] = useState<Phase>("loading");
   const [workspaceKey, setWorkspaceKey] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [authTick, setAuthTick] = useState(0);
+  const [signInRequest, setSignInRequest] = useState(0);
   const [autoNew, setAutoNew] = useState(false);
+
+  function handleLoggedOut() {
+    unlockPointer();
+    setSettingsOpen(false);
+    setWorkspaceKey(null);
+    setAuthTick((value) => value + 1);
+    setPhase("launcher");
+  }
 
   useEffect(() => {
     installClientLog();
   }, []);
+
+  useEffect(() => installStayInAppBack(), []);
+
+  useEffect(() => {
+    return registerAppBackHandler(() => {
+      if (settingsOpen) {
+        setSettingsOpen(false);
+        return true;
+      }
+      if (phase === "pick") {
+        setPhase("launcher");
+        return true;
+      }
+      if (phase === "workspace") {
+        unlockPointer();
+        resetSheetData();
+        setWorkspaceKey(null);
+        setPhase("pick");
+        return true;
+      }
+      return false;
+    });
+  }, [phase, settingsOpen]);
 
   async function boot() {
     const [setupRes, workspaceRes] = await Promise.all([
@@ -401,19 +447,15 @@ export function PhoneShell() {
       fetch("/api/workspace", { cache: "no-store" }),
     ]);
     const setup = (await setupRes.json()) as { ready?: boolean };
-    if (!setup.ready) {
-      setPhase("setup");
-      setWorkspaceKey(null);
-      return;
-    }
     void prefetchSheets();
     const workspace = (await workspaceRes.json()) as {
       target?: { kind: string } | null;
       label?: string | null;
       workspace?: string | null;
     };
-    if (workspace.target) {
-      setWorkspaceKey(workspace.label || workspace.workspace || "workspace");
+    // Always land on launcher when no workspace; setup (CLI/login) lives on that home screen.
+    if (setup.ready && workspace.target) {
+      setWorkspaceKey(workspace.workspace || workspace.label || "workspace");
       setPhase("workspace");
       return;
     }
@@ -422,7 +464,7 @@ export function PhoneShell() {
   }
 
   useEffect(() => {
-    void boot().catch(() => setPhase("setup"));
+    void boot().catch(() => setPhase("launcher"));
   }, []);
 
   if (phase === "loading") {
@@ -433,23 +475,12 @@ export function PhoneShell() {
     );
   }
 
-  if (phase === "setup") {
-    return (
-      <div data-shell className="mx-auto flex w-full max-w-lg min-h-0 flex-col overflow-hidden bg-background">
-        <SetupWizard
-          onReady={() => {
-            void prefetchSheets();
-            setPhase("launcher");
-          }}
-        />
-      </div>
-    );
-  }
-
   if (phase === "launcher") {
     return (
       <div data-shell className="mx-auto flex w-full max-w-lg min-h-0 flex-col overflow-hidden bg-background">
         <ProjectLauncher
+          key={authTick}
+          signInRequest={signInRequest}
           onReady={(label) => {
             void prefetchSheets();
             setWorkspaceKey(label);
@@ -466,10 +497,11 @@ export function PhoneShell() {
             if (!next) unlockPointer();
           }}
           showTrigger={false}
-          onLoggedOut={() => {
+          onLoggedOut={handleLoggedOut}
+          onSignIn={() => {
+            setSettingsOpen(false);
             unlockPointer();
-            setWorkspaceKey(null);
-            setPhase("setup");
+            setSignInRequest((value) => value + 1);
           }}
         />
       </div>
@@ -501,11 +533,7 @@ export function PhoneShell() {
           setWorkspaceKey(null);
           setPhase("pick");
         }}
-        onLoggedOut={() => {
-          unlockPointer();
-          setWorkspaceKey(null);
-          setPhase("setup");
-        }}
+        onLoggedOut={handleLoggedOut}
       />
     </ChatProvider>
   );

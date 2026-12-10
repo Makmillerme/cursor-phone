@@ -8,6 +8,7 @@ import { useI18n } from "@/components/i18n-provider";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { clearAuthCache, writeAuthCache } from "@/lib/auth-cache";
 import { LOCALES } from "@/lib/i18n";
 import { isFamilyHidden, parseModelId } from "@/lib/model-variant";
 import {
@@ -78,7 +79,39 @@ function writeUsageCache(value: UsagePayload) {
   }
 }
 
-function PlanAbout() {
+let usagePrefetch: Promise<UsagePayload | null> | null = null;
+
+/** Warm sessionStorage so Plan tab can paint used% immediately. */
+function prefetchPlanUsage() {
+  if (usagePrefetch) return usagePrefetch;
+  usagePrefetch = (async () => {
+    try {
+      const ac = new AbortController();
+      const timer = window.setTimeout(() => ac.abort(), 20_000);
+      const usageRes = await fetch("/api/agent-tools", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "usage" }),
+        signal: ac.signal,
+      });
+      window.clearTimeout(timer);
+      const body = (await usageRes.json()) as { usage?: UsagePayload };
+      const next = body.usage;
+      if (next && (next.plan || typeof next.usedPercent === "number")) {
+        writeUsageCache(next);
+        return next;
+      }
+    } catch {
+      /* keep prior cache */
+    } finally {
+      usagePrefetch = null;
+    }
+    return readUsageCache();
+  })();
+  return usagePrefetch;
+}
+
+function PlanAbout({ active = true }: { active?: boolean }) {
   const { t } = useI18n();
   const [usage, setUsage] = useState<UsagePayload | null>(() => readUsageCache());
   const [planFallback, setPlanFallback] = useState("");
@@ -179,8 +212,15 @@ function PlanAbout() {
   }
 
   useEffect(() => {
+    // Paint cache immediately whenever the Plan tab (or sheet) becomes active.
+    const cached = readUsageCache();
+    if (cached) {
+      setUsage(cached);
+      setLoadedOnce(true);
+    }
+    if (!active) return;
     void loadUsage();
-  }, []);
+  }, [active]);
 
   const percent = Math.max(0, Math.min(100, Number(usage?.usedPercent ?? 0)));
   const resetLabel = usage?.resetsAt
@@ -423,12 +463,14 @@ export function SettingsSheet({
   open,
   onOpenChange,
   onLoggedOut,
+  onSignIn,
   showTrigger = true,
   models = [],
 }: {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   onLoggedOut?: () => void;
+  onSignIn?: () => void;
   showTrigger?: boolean;
   models?: ModelRow[];
 }) {
@@ -452,6 +494,7 @@ export function SettingsSheet({
   const [catalogError, setCatalogError] = useState<string | null>(() => peekCatalog()?.error ?? null);
   const [github, setGithub] = useState(() => peekGithub() ?? { connected: false, user: null });
   const [token, setToken] = useState("");
+  const [logoutBusy, setLogoutBusy] = useState(false);
 
   useEffect(() => subscribeSettings(setData), []);
   useEffect(() => subscribeCatalog((snap) => {
@@ -471,6 +514,8 @@ export function SettingsSheet({
 
   useEffect(() => {
     if (!sheetOpen) return;
+    // Warm plan usage before the user opens the Plan tab.
+    void prefetchPlanUsage();
     let cancelled = false;
     void loadSettings({ cli: true }).catch(() => {
       if (!cancelled) toast.error(t("settings.openFail"));
@@ -568,23 +613,54 @@ export function SettingsSheet({
   }
 
   async function logout() {
-    const response = await fetch("/api/setup", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action: "logout" }),
-    });
-    if (!response.ok) {
+    if (logoutBusy) return;
+    setLogoutBusy(true);
+    try {
+      const response = await fetch("/api/setup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "logout" }),
+      });
+      const body = (await response.json().catch(() => null)) as
+        | { ok?: boolean; auth?: { loggedIn?: boolean; email?: string | null } }
+        | null;
+      if (!response.ok || body?.ok === false) {
+        toast.error(t("settings.logoutFail"));
+        return;
+      }
+      // Clear workspace session only — never stop the Next.js server.
+      await fetch("/api/workspace", { method: "DELETE" }).catch(() => undefined);
+      const loggedOutAuth = { loggedIn: false, email: null as string | null };
+      clearAuthCache();
+      writeAuthCache({
+        loggedIn: false,
+        email: null,
+        version: data?.version ?? null,
+        installed: true,
+        containerAcknowledged: true,
+      });
+      if (data) {
+        patchSettings({ ...data, auth: loggedOutAuth });
+      } else {
+        clearSettingsCache();
+      }
+      setData((current) =>
+        current
+          ? { ...current, auth: loggedOutAuth }
+          : current,
+      );
+      setSheetOpen(false);
+      onLoggedOut?.();
+    } catch {
       toast.error(t("settings.logoutFail"));
-      return;
+    } finally {
+      setLogoutBusy(false);
     }
-    await fetch("/api/workspace", { method: "DELETE" });
-    clearSettingsCache();
-    setSheetOpen(false);
-    onLoggedOut?.();
   }
 
-  const email = data?.auth.email || t("settings.title");
-  const initial = (data?.auth.email || "U").slice(0, 1).toUpperCase();
+  const loggedIn = Boolean(data?.auth.loggedIn && data?.auth.email);
+  const email = loggedIn ? data!.auth.email! : t("settings.title");
+  const initial = loggedIn ? data!.auth.email!.slice(0, 1).toUpperCase() : "C";
 
   return (
     <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
@@ -608,7 +684,7 @@ export function SettingsSheet({
       <SheetContent side="bottom" className="flex h-[85dvh] max-h-[85dvh] w-full max-w-full min-w-0 flex-col gap-0 overflow-x-hidden overflow-y-hidden p-0 data-[side=bottom]:h-[85dvh]">
         <SheetHeader className="border-b">
           <SheetTitle>{t("settings.title")}</SheetTitle>
-          <SheetDescription>{data?.auth.email || "Cursor Mobile"}</SheetDescription>
+          <SheetDescription>{loggedIn ? data!.auth.email! : t("launcher.signIn")}</SheetDescription>
         </SheetHeader>
         <div className="flex flex-wrap gap-1 border-b px-2 py-2">
           {(
@@ -656,14 +732,27 @@ export function SettingsSheet({
                     ))}
                   </div>
                 </div>
-                <Button variant="destructive" onClick={() => void logout()}>
-                  {t("settings.logout")}
-                </Button>
+                {loggedIn ? (
+                  <Button variant="destructive" disabled={logoutBusy} onClick={() => void logout()}>
+                    {logoutBusy ? <Spinner className="size-4" /> : null}
+                    {t("settings.logout")}
+                  </Button>
+                ) : (
+                  <Button
+                    disabled={logoutBusy}
+                    onClick={() => {
+                      setSheetOpen(false);
+                      onSignIn?.();
+                    }}
+                  >
+                    {t("launcher.signIn")}
+                  </Button>
+                )}
               </>
             ) : null}
-            {section === "plan" ? (
-              <PlanAbout />
-            ) : null}
+            <div className={section === "plan" ? "flex flex-col" : "hidden"}>
+              <PlanAbout active={sheetOpen && section === "plan"} />
+            </div>
             {section === "customize" ? (
               <div className="flex flex-col gap-3">
                 <div className="flex items-center justify-between rounded-xl border px-3 py-3">

@@ -11,6 +11,7 @@ import { TerminalKeyBar } from "@/components/terminal-key-bar";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { applyTermMods, EMPTY_TERM_MODS, termModsChanged, type TermMods } from "@/lib/term-keys";
+import { registerAppBackHandler } from "@/lib/stay-in-app-back";
 import { attachTermTouch } from "@/lib/term-touch";
 
 import "@xterm/xterm/css/xterm.css";
@@ -498,6 +499,10 @@ export function TerminalScreen({ visible = true }: { visible?: boolean }) {
   const { t } = useI18n();
   const [tabs, setTabs] = useState<TermTab[]>([]);
   const [active, setActive] = useState("");
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const [hydrated, setHydrated] = useState(false);
   const labelsRef = useRef<Map<string, string>>(new Map());
   const pendingIds = useRef(new Set<string>());
@@ -645,6 +650,16 @@ export function TerminalScreen({ visible = true }: { visible?: boolean }) {
       cancelled = true;
       source.close();
     };
+  }, []);
+
+  useEffect(() => {
+    return registerAppBackHandler(() => {
+      if (!visibleRef.current) return false;
+      const id = activeRef.current;
+      if (!id) return false;
+      close(id);
+      return true;
+    });
   }, []);
 
   return (
