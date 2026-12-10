@@ -1,2 +1,2 @@
 #!/data/data/com.termux/files/usr/bin/bash
-exec /data/data/com.termux/files/usr/bin/stop cursor "$@"
+exec "$(dirname "$0")/stop" cursor "$@"

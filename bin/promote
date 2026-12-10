@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Ubuntu: `promote cursor` (no hyphen). Bare Termux uses promote-termux.
+set -euo pipefail
+
+ROOT=/root/cursormobile
+START=/root/.local/bin/start
+PROMOTE_FULL=$ROOT/bin/promote-cursor
+
+usage() {
+  cat <<'EOF'
+Команди:
+
+  promote cursor [сек]     rebuild HOST :3000 + рестарт + відкрити Cursor Mobile
+
+Аліас: promote-cursor, start cursor promote.
+EOF
+}
+
+main() {
+  local cmd=${1:-help}
+  if [[ $# -gt 0 ]]; then
+    shift
+  fi
+  case $cmd in
+    help | -h | --help)
+      usage
+      ;;
+    cursor)
+      # Prefer lasting full promote (stop → build → start) when available.
+      if [[ -x $PROMOTE_FULL ]]; then
+        exec "$PROMOTE_FULL" "$@"
+      fi
+      exec "$START" cursor promote "$@"
+      ;;
+    *)
+      echo "Невідома команда: promote $cmd" >&2
+      usage >&2
+      return 1
+      ;;
+  esac
+}
+
+main "$@"

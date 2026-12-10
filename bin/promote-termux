@@ -1,0 +1,29 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Bare Termux: `promote cursor` (no hyphen) → same as promote-cursor.
+set -euo pipefail
+
+PREFIX=/data/data/com.termux/files/usr
+INNER=/root/.local/bin/promote
+PD=$PREFIX/bin/proot-distro
+
+if grep -q PRoot /proc/version 2>/dev/null; then
+  exec "$INNER" "$@"
+fi
+
+cmd=${1:-help}
+
+case $cmd in
+  help | -h | --help)
+    exec "$PD" login ubuntu -w /root -- "$INNER" help
+    ;;
+  cursor)
+    shift || true
+    # Reuse existing Termux promote-cursor (detach-safe start).
+    exec "$PREFIX/bin/promote-cursor" "$@"
+    ;;
+  *)
+    echo "Невідома команда: promote $cmd" >&2
+    echo "Використання: promote cursor [сек]" >&2
+    exit 1
+    ;;
+esac

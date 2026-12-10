@@ -282,7 +282,12 @@ export function PlanPrompt({
           <Button
             type="button"
             size="sm"
+            tabIndex={-1}
             disabled={busy}
+            onPointerDown={(event) => {
+              // Do not steal composer focus / dismiss keyboard while a turn is streaming.
+              event.preventDefault();
+            }}
             onClick={() => void build()}
             className="h-8 rounded-full border border-amber-400/80 bg-amber-600 px-4 text-amber-50 hover:bg-amber-500"
           >

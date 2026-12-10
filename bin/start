@@ -38,23 +38,22 @@ export PATH="/root/.local/bin:/usr/bin:$PATH"
 
 usage() {
   cat <<'EOF'
-Команди з голого Termux (вони самі заходять в Ubuntu):
+Команди Cursor Mobile (Termux або Ubuntu):
 
-  start cursor              відкрити Cursor Mobile у браузері телефону
-  start cursor tui          чат у цьому терміналі (agent / grok CLI)
-  start cursor status       стан host (:3000), serve і dev (:3001)
-  start cursor dev          next dev preview на :3001 (окремий state)
-  start cursor dev stop     зупинити лише dev preview
-  start cursor promote      npm run build + рестарт GUI (:3000) + відкрити Cursor Mobile
-  stop cursor               зупинити сторінку і сервер
-  start serena              сервер Serena (stdio, термінал зайнятий)
-  start sequential          сервер sequential-thinking (stdio)
+  start cursor              запустити Cursor Mobile (:3000) і відкрити в браузері
+  stop cursor               повністю вимкнути Mobile: next :3000/:3001, serve, orphans
+  promote cursor [сек]      rebuild + рестарт HOST :3000 + відкрити (без дефіса)
+  help cursor               цей список команд
 
-Те саме коротше: start-cursor, stop-cursor, start-serena, start-sequential.
-Promote = web-only bounce (Termux/proot/agent serve лишаються живі).
-Логін CLI лежить в Ubuntu (~/.grok/auth.json) і переживає закриття.
+Додатково:
+  start cursor status       стан host / dev / serve
+  start cursor tui          чат у терміналі (agent CLI)
+  start cursor dev          next dev preview :3001
+  start cursor dev stop     зупинити лише dev
+  start cursor promote      те саме, що promote cursor (web-only bounce)
 
-Workspace для self-dev: /root/Project/cursormobile (bind на app sources).
+Аліаси: start-cursor, stop-cursor, promote-cursor.
+Логін CLI (~/.grok/auth.json) stop cursor НЕ чіпає.
 EOF
 }
 
@@ -144,23 +143,107 @@ start_web() {
   return 1
 }
 
-stop_web() {
-  local pid=""
-  pid=$(web_pid || true)
-  if [[ -z $pid ]]; then
-    rm -f "$WEB_PID_FILE"
-    return 0
-  fi
+pids_on_port() {
+  local port=$1
+  python3 - "$port" <<'PY'
+import os, sys
+port = int(sys.argv[1])
+pids = set()
+# /proc/net/tcp(+6): local port is field 1 after :, hex
+def collect(path):
+    try:
+        lines = open(path).read().splitlines()[1:]
+    except OSError:
+        return
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 10:
+            continue
+        local = parts[1]
+        try:
+            p = int(local.split(":")[1], 16)
+        except Exception:
+            continue
+        if p != port:
+            continue
+        try:
+            inode = parts[9]
+        except Exception:
+            continue
+        if inode == "0":
+            continue
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            fd = f"/proc/{pid}/fd"
+            try:
+                for name in os.listdir(fd):
+                    try:
+                        target = os.readlink(f"{fd}/{name}")
+                    except OSError:
+                        continue
+                    if target == f"socket:[{inode}]":
+                        pids.add(int(pid))
+            except OSError:
+                continue
+collect("/proc/net/tcp")
+collect("/proc/net/tcp6")
+print("\n".join(str(p) for p in sorted(pids)))
+PY
+}
+
+kill_pid_tree() {
+  local pid=$1
+  [[ $pid =~ ^[0-9]+$ ]] || return 0
+  [[ $pid -gt 1 ]] || return 0
   kill "$pid" 2>/dev/null || true
   local i
   for i in 1 2 3 4 5; do
-    kill -0 "$pid" 2>/dev/null || break
+    kill -0 "$pid" 2>/dev/null || return 0
     sleep 0.2
   done
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -9 "$pid" 2>/dev/null || true
+  kill -9 "$pid" 2>/dev/null || true
+}
+
+kill_port_listeners() {
+  local port=$1
+  local pid
+  for pid in $(pids_on_port "$port"); do
+    kill_pid_tree "$pid"
+  done
+}
+
+kill_cursormobile_next() {
+  # Orphans reparent to PID 1; web.pid alone is not enough after Termux close.
+  local pid args
+  for pid in $(ps -eo pid=,args= 2>/dev/null | awk '/cursormobile\/web/ && /next/ {print $1}'); do
+    kill_pid_tree "$pid"
+  done
+  for pid in $(ps -eo pid=,args= 2>/dev/null | awk '/next-server/ {print $1}'); do
+    args=$(ps -p "$pid" -o args= 2>/dev/null || true)
+    # next-server often has short argv; if it holds :3000/:3001 we already kill via port.
+    [[ $args == *next-server* ]] || continue
+  done
+  kill_port_listeners "$WEB_PORT"
+  kill_port_listeners "$DEV_PORT"
+}
+
+stop_web() {
+  local pid=""
+  pid=$(web_pid || true)
+  if [[ -n $pid ]]; then
+    kill_pid_tree "$pid"
   fi
   rm -f "$WEB_PID_FILE"
+  kill_port_listeners "$WEB_PORT"
+  # Catch next-server orphans for this app.
+  local p
+  for p in $(ps -eo pid=,args= 2>/dev/null | awk '/next-server \(v/ {print $1}'); do
+    # Only if listening on host port or cwd under cursormobile
+    if pids_on_port "$WEB_PORT" | grep -qx "$p"; then
+      kill_pid_tree "$p"
+    fi
+  done
 }
 
 wake_lock() {
@@ -211,20 +294,11 @@ ensure_project_app_bind() {
 stop_dev() {
   local pid=""
   pid=$(dev_pid || true)
-  if [[ -z $pid ]]; then
-    rm -f "$DEV_PID_FILE"
-    return 0
-  fi
-  kill "$pid" 2>/dev/null || true
-  local i
-  for i in 1 2 3 4 5 6 7 8 9 10; do
-    kill -0 "$pid" 2>/dev/null || break
-    sleep 0.2
-  done
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -9 "$pid" 2>/dev/null || true
+  if [[ -n $pid ]]; then
+    kill_pid_tree "$pid"
   fi
   rm -f "$DEV_PID_FILE"
+  kill_port_listeners "$DEV_PORT"
 }
 
 cmd_dev() {
@@ -340,28 +414,31 @@ cmd_status() {
 }
 
 cmd_stop() {
+  # Full Mobile teardown: host web, dev preview, optional agent serve, port orphans.
+  # Does NOT logout grok / wipe ~/.grok/auth.json; does NOT kill unrelated agent TUI
+  # unless it is our `agent serve` on BIND_PORT.
   local pid=""
   pid=$(server_pid || true)
-  if [[ -z $pid ]]; then
-    rm -f "$PID_FILE"
-    stop_web
-    wake_unlock
-    echo "Зупинено."
-    return 0
-  fi
-  kill "$pid" 2>/dev/null || true
-  local i
-  for i in 1 2 3 4 5; do
-    kill -0 "$pid" 2>/dev/null || break
-    sleep 0.2
-  done
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -9 "$pid" 2>/dev/null || true
+  if [[ -n $pid ]]; then
+    kill_pid_tree "$pid"
   fi
   rm -f "$PID_FILE"
+  stop_dev
   stop_web
+  kill_cursormobile_next
+  kill_port_listeners "$BIND_PORT"
+  # ACP stdio children spawned for phone chat (best-effort; ignore foreign agents).
+  local p args
+  for p in $(ps -eo pid=,args= 2>/dev/null | awk '/agent acp|grok agent .*stdio/ {print $1}'); do
+    args=$(ps -p "$p" -o args= 2>/dev/null || true)
+    [[ $args == *acp* || $args == *stdio* ]] || continue
+    # Skip the interactive host daemon for this chat session.
+    [[ $args == *xai-grok-agent-host* ]] && continue
+    [[ $args == *daemon* ]] && continue
+    kill_pid_tree "$p"
+  done
   wake_unlock
-  echo "Зупинено."
+  echo "Зупинено Cursor Mobile (next :$WEB_PORT/:${DEV_PORT}, serve :$BIND_PORT)."
 }
 
 run_server_foreground() {
@@ -452,6 +529,12 @@ cmd_cursor() {
       cmd_dev "${1:-start}"
       ;;
     promote | rebuild | ship)
+      shift || true
+      # Optional delay seconds: start cursor promote 2
+      if [[ ${1:-} =~ ^[0-9]+$ ]]; then
+        sleep "$1"
+        shift || true
+      fi
       cmd_promote
       ;;
     *)

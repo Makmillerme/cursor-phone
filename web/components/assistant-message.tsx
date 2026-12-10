@@ -49,12 +49,22 @@ function imageSteps(message: Assistant) {
 }
 
 function isShellishStep(step: ChatStep) {
-  const kind = step.kind || "";
+  const kind = (step.kind || "").toLowerCase();
   const title = step.title || "";
+  const titleLower = title.toLowerCase();
   return (
-    /^(execute|shell|bash|command|terminal|powershell|pwsh)$/i.test(kind) ||
+    /^(execute|shell|bash|command|terminal|powershell|pwsh|run_terminal_cmd|run_command|run-terminal-cmd)$/i.test(
+      kind,
+    ) ||
     /^Execute/i.test(title) ||
-    /^Shell/i.test(title)
+    /^Shell/i.test(title) ||
+    /execute_shell_command/i.test(title) ||
+    /run_terminal_cmd/i.test(title) ||
+    /run_command/i.test(title) ||
+    /serena.*shell/i.test(titleLower) ||
+    /agent shell/i.test(titleLower) ||
+    // Cursor/ACP often titles shell tools as "Shell: …" or bare command lines with shell kind missing.
+    (/^\$\s/m.test(title) && /shell|bash|terminal|execute/i.test(kind + title))
   );
 }
 
@@ -195,6 +205,52 @@ function ToolsBlock({ steps }: { steps: ChatStep[] }) {
   );
 }
 
+function ShellCommandBlock({ step }: { step: ChatStep }) {
+  const { t } = useI18n();
+  const running = stepRunning(step);
+  const [open, setOpen] = useState(false);
+  const label = stepLabel(step);
+  const body = (step.diff || "").trim();
+
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="min-w-0">
+      <CollapsibleTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          className="h-8 w-full justify-start gap-2 rounded-lg px-2 text-muted-foreground hover:text-foreground"
+        >
+          {running ? <LoaderCircleIcon className="size-3.5 animate-spin" /> : null}
+          <span className="min-w-0 flex-1 truncate text-left text-[13px] font-medium">
+            {running ? t("chat.commandRunning") : t("chat.commandRun")}
+          </span>
+          <ChevronRightIcon className={`size-3.5 transition-transform ${open ? "rotate-90" : ""}`} />
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <div className="flex flex-col gap-1 px-2 pb-2">
+          <p className="truncate text-[12.5px] leading-5 text-foreground/90">
+            {label.server ? (
+              <>
+                <span className="text-muted-foreground">{label.server}</span>
+                <span className="text-muted-foreground"> · </span>
+                <span>{label.name}</span>
+              </>
+            ) : (
+              label.name
+            )}
+          </p>
+          {body ? (
+            <pre className="max-h-48 overflow-auto rounded-lg bg-muted/30 p-2 font-mono text-[11px] leading-4 whitespace-pre-wrap text-muted-foreground">
+              {body}
+            </pre>
+          ) : null}
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
 function ThoughtBlock({ thought, pending }: { thought: string; pending?: boolean }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -329,7 +385,26 @@ function renderParts(message: Assistant) {
         />,
       );
     } else if (part.kind === "tools") {
-      nodes.push(<ToolsBlock key={part.id} steps={part.steps} />);
+      // Keep ShellCommandBlock interleaved with ToolsBlock in step arrival order.
+      let otherRun: typeof part.steps = [];
+      let runIndex = 0;
+      const flushOther = () => {
+        if (otherRun.length === 0) return;
+        const steps = otherRun;
+        otherRun = [];
+        nodes.push(
+          <ToolsBlock key={`${part.id}-tools-${runIndex++}-${steps[0]?.id ?? "x"}`} steps={steps} />,
+        );
+      };
+      for (const step of part.steps) {
+        if (isShellishStep(step)) {
+          flushOther();
+          nodes.push(<ShellCommandBlock key={`${part.id}-shell-${step.id}`} step={step} />);
+        } else {
+          otherRun.push(step);
+        }
+      }
+      flushOther();
     } else if (part.kind === "notice") {
       nodes.push(<NoticeBlock key={part.id} text={part.text} tone={part.tone} />);
     } else if (part.kind === "text" && part.text) {

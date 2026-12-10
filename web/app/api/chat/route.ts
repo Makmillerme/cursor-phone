@@ -59,6 +59,7 @@ export async function POST(request: Request) {
   let config: Record<string, string> | undefined;
   let skill = "";
   let turnId = "";
+  let userMessageId = "";
   try {
     const body = (await request.json()) as {
       text?: unknown;
@@ -68,11 +69,17 @@ export async function POST(request: Request) {
       config?: unknown;
       skill?: unknown;
       turnId?: unknown;
+      userMessageId?: unknown;
     };
     skill = typeof body.skill === "string" ? body.skill.trim() : "";
     turnId =
       typeof body.turnId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(body.turnId.trim())
         ? body.turnId.trim()
+        : "";
+    userMessageId =
+      typeof body.userMessageId === "string" &&
+      /^[0-9a-f-]{36}$/i.test(body.userMessageId.trim())
+        ? body.userMessageId.trim()
         : "";
     text = typeof body.text === "string" ? body.text.trim() : "";
     threadId =
@@ -207,6 +214,16 @@ export async function POST(request: Request) {
         await session.ready();
         threadId = session.currentId();
         publish({ type: "session", id: session.currentId(), forked: session.wasForked() });
+        // Persist user before prompt so promote/kill cannot orphan the turn in prompts[] only.
+        await appendMessages(session.currentId(), [
+          {
+            role: "user",
+            ...(userMessageId ? { id: userMessageId } : {}),
+            text: text || (files.length ? "файл" : images.length ? "фото" : ""),
+            images: images.map((image) => `data:${image.mimeType};base64,${image.data}`),
+            files: files.map((file) => file.name),
+          },
+        ]).catch(() => undefined);
         await session.prompt(
           { text: agentText, images, files, modeId, config, ...(turnId ? { turnId } : {}) },
           publish,
@@ -218,12 +235,6 @@ export async function POST(request: Request) {
         request.signal.removeEventListener("abort", onAbort);
         if (/^[0-9a-f-]{36}$/i.test(sessionId)) {
           await appendMessages(sessionId, [
-            {
-              role: "user",
-              text: text || (files.length ? "файл" : images.length ? "фото" : ""),
-              images: images.map((image) => `data:${image.mimeType};base64,${image.data}`),
-              files: files.map((file) => file.name),
-            },
             {
               role: "assistant",
               text: assistant.text,

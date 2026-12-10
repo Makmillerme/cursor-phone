@@ -1,0 +1,28 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Bare Termux: `help cursor`
+set -euo pipefail
+
+PREFIX=/data/data/com.termux/files/usr
+INNER=/root/.local/bin/help
+START_INNER=/root/.local/bin/start
+PD=$PREFIX/bin/proot-distro
+
+if grep -q PRoot /proc/version 2>/dev/null; then
+  exec "$INNER" "$@"
+fi
+
+cmd=${1:-cursor}
+
+case $cmd in
+  help | -h | --help)
+    exec "$PD" login ubuntu -w /root -- "$INNER" help
+    ;;
+  cursor | "")
+    exec "$PD" login ubuntu -w /root -- "$START_INNER" help
+    ;;
+  *)
+    echo "Невідома команда: help $cmd" >&2
+    echo "Використання: help cursor" >&2
+    exit 1
+    ;;
+esac

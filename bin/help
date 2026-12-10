@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Ubuntu: `help cursor`. Bare Termux uses help-termux.
+set -euo pipefail
+
+START=/root/.local/bin/start
+
+usage_self() {
+  cat <<'EOF'
+Команди:
+
+  help cursor              показати команди Cursor Mobile
+EOF
+}
+
+main() {
+  local cmd=${1:-cursor}
+  if [[ $# -gt 0 ]]; then
+    shift
+  fi
+  case $cmd in
+    help | -h | --help)
+      usage_self
+      ;;
+    cursor | "")
+      exec "$START" help
+      ;;
+    *)
+      echo "Невідома команда: help $cmd" >&2
+      usage_self >&2
+      return 1
+      ;;
+  esac
+}
+
+main "$@"
