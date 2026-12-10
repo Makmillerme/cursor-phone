@@ -43,6 +43,30 @@ import {
   upsertThread,
 } from "@/lib/sheet-data";
 
+function normalizeToolKind(kind: string | undefined, title: string | undefined) {
+  const rawKind = (kind || "").trim();
+  const rawTitle = (title || "").trim();
+  if (
+    /^(execute|shell|bash|command|terminal|powershell|pwsh|run_terminal_cmd|run_command|run-terminal-cmd)$/i.test(
+      rawKind,
+    )
+  ) {
+    return "shell";
+  }
+  if (
+    /^Execute/i.test(rawTitle) ||
+    /^Shell/i.test(rawTitle) ||
+    /execute_shell_command/i.test(rawTitle) ||
+    /run_terminal_cmd/i.test(rawTitle) ||
+    /run_command/i.test(rawTitle) ||
+    /serena.*shell/i.test(rawTitle) ||
+    /agent shell/i.test(rawTitle)
+  ) {
+    return "shell";
+  }
+  return rawKind || "other";
+}
+
 type Assistant = {
   id: string;
   role: "assistant";
@@ -152,6 +176,8 @@ type ThreadView = {
   config: Record<string, string>;
   busy: boolean;
   queue: QueuedPrompt[];
+  /** Bumped on edit/resend truncate so mergeReplay will not restore the cut tail. */
+  messagesRevision?: number;
 };
 
 export type QueuedPrompt = {
@@ -480,8 +506,10 @@ const ChatContext = createContext<ChatModel | null>(null);
 
 function messageFrom(row: TranscriptMessage): ChatMessage {
   if (row.role === "user") {
+    const stable =
+      typeof row.id === "string" && row.id.trim().length > 0 ? row.id.trim() : crypto.randomUUID();
     return {
-      id: crypto.randomUUID(),
+      id: stable,
       role: "user",
       text: row.text,
       images: Array.isArray(row.images) ? row.images.filter((v) => typeof v === "string") : [],
@@ -600,6 +628,28 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     });
   }, []);
 
+  useEffect(() => {
+    const flush = () => {
+      if (draftTimerRef.current) {
+        window.clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = null;
+      }
+      writeComposerDraft(workspaceKeyRef.current, activeRef.current, draftRef.current);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flush();
+    };
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("beforeunload", flush);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      flush();
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("beforeunload", flush);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
   const commandsRef = useRef<SessionCommand[]>([]);
 
   function commandKey(item: SessionCommand) {
@@ -644,7 +694,10 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
   }
 
   function wipeDraftPersist(id: string) {
-    if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+    if (draftTimerRef.current) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
     clearComposerDraft(workspaceKeyRef.current, id);
     if (id === activeRef.current) draftRef.current = "";
   }
@@ -656,10 +709,12 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     startTransition(() => {
       patch(id, (thread) => (thread.draft === value ? thread : { ...thread, draft: value }));
     });
-    if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
-    draftTimerRef.current = window.setTimeout(() => {
-      writeComposerDraft(workspaceKeyRef.current, id, value);
-    }, 250);
+    // Sync persist — debounce lost drafts on leave/kill before the timer fired.
+    if (draftTimerRef.current) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    writeComposerDraft(workspaceKeyRef.current, id, value);
   }
 
   function setMode(id: string) {
@@ -856,6 +911,13 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     if (thread.messages.length === 0) {
       return { ...thread, messages: replay.map(messageFrom) };
     }
+    // After edit/resend truncate, never restore a longer remote tail.
+    if (
+      (thread.messagesRevision ?? 0) > 0 &&
+      replay.length > thread.messages.length
+    ) {
+      return thread;
+    }
     const remoteAssist = replay.filter((message) => message.role === "assistant" && message.text.trim());
     if (remoteAssist.length === 0) return thread;
     const localAssist = thread.messages.filter(
@@ -937,11 +999,18 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     });
     setThreads((current) => {
       const existing = current[id];
+      const liveDraft = current[LIVE]?.draft?.trim() ? current[LIVE]!.draft : "";
       const hasPayload = replay.length > 0 || prompts.length > 0;
       const idle = !existing || (!existing.busy && existing.queue.length === 0);
+      // Keep in-progress typing (LIVE / draftRef) when autoload switches onto a real thread.
       const keepDraft =
-        (existing?.draft?.trim() ? existing.draft : "") || cachedDraft || "";
+        (existing?.draft?.trim() ? existing.draft : "") ||
+        cachedDraft ||
+        draftRef.current.trim() ||
+        liveDraft ||
+        "";
       draftRef.current = keepDraft;
+      if (keepDraft) writeComposerDraft(workspaceKeyRef.current, id, keepDraft);
       const nextView =
         idle && hasPayload
           ? {
@@ -950,7 +1019,10 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
               photos: existing?.photos ?? [],
             }
           : existing
-            ? { ...mergeReplay(existing, replay), draft: existing.draft.trim() ? existing.draft : keepDraft }
+            ? {
+                ...mergeReplay(existing, replay),
+                draft: existing.draft.trim() ? existing.draft : keepDraft,
+              }
             : { ...fresh(prompts, replay), draft: keepDraft };
       return pruneThreadViews({ ...current, [id]: nextView }, id);
     });
@@ -970,12 +1042,30 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       if (replay.length === 0 && prompts.length === 0) return;
       setThreads((current) => {
         const view = current[id];
+        const keepDraft =
+          (view?.draft?.trim() ? view.draft : "") ||
+          draftRef.current.trim() ||
+          readComposerDraft(workspaceKeyRef.current, id) ||
+          "";
+        const keepPhotos = view?.photos ?? [];
+        if (keepDraft && !draftRef.current.trim()) draftRef.current = keepDraft;
         if (!view || (view.messages.length === 0 && !view.busy && view.queue.length === 0)) {
-          return { ...current, [id]: fresh(prompts, replay) };
+          // fresh() starts with draft:"" — must not wipe composer while loading messages.
+          return {
+            ...current,
+            [id]: { ...fresh(prompts, replay), draft: keepDraft, photos: keepPhotos },
+          };
         }
         const next = mergeReplay(view, replay);
         if (next === view) return current;
-        return { ...current, [id]: next };
+        return {
+          ...current,
+          [id]: {
+            ...next,
+            draft: next.draft.trim() ? next.draft : keepDraft,
+            photos: next.photos?.length ? next.photos : keepPhotos,
+          },
+        };
       });
     } catch {
       return;
@@ -1074,18 +1164,9 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
           const preferred = readLastThreadId(workspace);
           const pick = rows.find((thread) => thread.id === preferred) ?? rows[0];
           if (!pick || activeRef.current !== LIVE) return;
-          activeRef.current = pick.id;
-          setActiveId(pick.id);
-          touchRecent(pick.id);
-          writeLastThreadId(workspace, pick.id);
-          setThreads((current) => {
-            const replay = (pick.messages ?? []) as TranscriptMessage[];
-            const existing = current[pick.id];
-            const updated = existing
-              ? { ...current, [pick.id]: mergeReplay(existing, replay) }
-              : { ...current, [pick.id]: fresh(pick.prompts, replay) };
-            return pruneThreadViews(updated, pick.id);
-          });
+          workspaceKeyRef.current = workspace;
+          // openThread restores composer draft for this id (fresh() alone wiped it).
+          openThread(pick.id, pick.prompts, (pick.messages ?? []) as TranscriptMessage[]);
           await hydrateActive();
           await loadOptions();
           return;
@@ -1192,6 +1273,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     haltRef.current.delete(box);
     busyRef.current.add(box);
     const assistantId = crypto.randomUUID();
+    const userMessageId = crypto.randomUUID();
     wipeDraftPersist(box);
     patch(box, (thread) => ({
       ...thread,
@@ -1201,7 +1283,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       busy: true,
       messages: [
         ...thread.messages,
-        { id: crypto.randomUUID(), role: "user", text, images: photos.filter((photo) => photo.src).map((photo) => photo.src), files: photos.filter((photo) => !photo.src).map((photo) => photo.name) },
+        { id: userMessageId, role: "user", text, images: photos.filter((photo) => photo.src).map((photo) => photo.src), files: photos.filter((photo) => !photo.src).map((photo) => photo.name) },
         {
           id: assistantId,
           role: "assistant",
@@ -1265,6 +1347,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
             skill,
             threadId: box === LIVE ? undefined : box,
             turnId: assistantId,
+            userMessageId,
             modeId,
             config,
             images: photos.map((photo) => ({ mimeType: photo.mimeType, data: photo.data, name: photo.name })),
@@ -1362,20 +1445,23 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
                     event.urls && event.urls.length > 0
                       ? [...new Set([...(known?.urls ?? []), ...event.urls])]
                       : known?.urls;
+                  const nextTitle = event.title ?? known?.title ?? t("chat.tool");
+                  const nextKind = normalizeToolKind(event.kind ?? known?.kind, nextTitle);
                   const step: ChatStep = known
                     ? {
                         ...known,
-                        title: event.title ?? known.title,
-                        kind: event.kind ?? known.kind,
+                        title: nextTitle,
+                        kind: nextKind,
                         status: event.status ?? known.status,
                         paths: event.paths.length > 0 ? event.paths : known.paths,
                         urls,
+                        // Keep growing shell output when ACP streams into diff.
                         diff: event.diff ?? known.diff,
                       }
                     : {
                         id: event.id,
-                        title: event.title || t("chat.tool"),
-                        kind: event.kind || "other",
+                        title: nextTitle,
+                        kind: nextKind,
                         status: event.status || "in_progress",
                         paths: event.paths,
                         urls,
@@ -1384,15 +1470,16 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
                   return withParts(message, upsertTool(message.parts, step));
                 }),
               }));
-              // Native CreatePlan (and any tool that emits *.plan.md): show non-blocking plan card.
+              // Only CreatePlan tool completions show a plan card — bare *.plan.md in Read/Shell paths must not.
               const title = event.title || "";
-              const mergedPaths = event.paths.length
-                ? event.paths
-                : [];
-              const planPath =
-                mergedPaths.find((item) => isPlanMarkdownPath(item)) ||
-                extractPlanPathFromText(title) ||
-                (/create\s*plan/i.test(title) ? mergedPaths[0] : undefined);
+              const isCreatePlanTool =
+                /create\s*plan/i.test(title) || /create_plan/i.test(title) || /create_plan/i.test(toolKind);
+              const mergedPaths = event.paths.length ? event.paths : [];
+              const planPath = isCreatePlanTool
+                ? mergedPaths.find((item) => isPlanMarkdownPath(item)) ||
+                  extractPlanPathFromText(title) ||
+                  mergedPaths[0]
+                : undefined;
               const toolDone = /^(completed|success|done|ok)$/i.test(toolStatus);
               if (planPath && toolDone) {
                 void (async () => {
@@ -1419,11 +1506,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
                       afterMessageId: planAfterMessageId(),
                     });
                     if (parsed.todos.length) setTodos(parsed.todos);
-                    window.dispatchEvent(
-                      new CustomEvent("cursor-mobile-open-file", {
-                        detail: { path: openPath, reveal: false },
-                      }),
-                    );
+                    // View plan opens the file; do not auto-open on hydrate.
                   } catch {
                     /* ignore missing plan file */
                   }
@@ -1438,20 +1521,9 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
               });
             } else if (event.type === "plan") {
               flushBuffers();
-              const pendingPlan: AcpPlanPrompt = {
-                requestId: event.requestId,
-                name: event.name,
-                overview: event.overview,
-                plan: event.plan,
-                todos: event.todos,
-                relative: null,
-                planUri: null,
-                afterMessageId: planAfterMessageId(),
-              };
-              mergePlanPrompt(pendingPlan);
+              const afterMessageId = planAfterMessageId();
               if (event.todos.length) setTodos(event.todos);
-              // Save preview, preload editor quietly, and auto-accept ACP so chat stays usable
-              // without forcing Build. Card remains for View plan / Build.
+              // Show the card only after plan-preview writes the .plan.md (not before create/save).
               void fetch("/api/chat/client", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
@@ -1470,22 +1542,16 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
                     planUri?: string;
                   };
                   if (!response.ok || !body.relative) return;
-                  setPlanPrompt((current) =>
-                    current && current.requestId === event.requestId
-                      ? {
-                          ...current,
-                          relative: body.relative,
-                          planUri: body.planUri ?? null,
-                          afterMessageId: current.afterMessageId,
-                          built: current.built,
-                        }
-                      : current,
-                  );
-                  window.dispatchEvent(
-                    new CustomEvent("cursor-mobile-open-file", {
-                      detail: { path: body.relative, reveal: false },
-                    }),
-                  );
+                  mergePlanPrompt({
+                    requestId: event.requestId,
+                    name: event.name,
+                    overview: event.overview,
+                    plan: event.plan,
+                    todos: event.todos,
+                    relative: body.relative,
+                    planUri: body.planUri ?? null,
+                    afterMessageId,
+                  });
                   void fetch("/api/chat/client", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
@@ -1594,7 +1660,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
           const pending = pendingEditRef.current;
           if (pending && pending.origin === box) {
             pendingEditRef.current = null;
-            applyEditAndRun(pending);
+            void applyEditAndRun(pending);
             return;
           }
           return;
@@ -1614,7 +1680,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     })();
   }
 
-  function applyEditAndRun(edit: {
+  async function applyEditAndRun(edit: {
     origin: string;
     messageId: string;
     text: string;
@@ -1624,9 +1690,39 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     skill?: string;
   }) {
     wipeDraftPersist(edit.origin);
+    const view = threadsRef.current[edit.origin] ?? threads[edit.origin];
+    const index = view?.messages.findIndex((message) => message.id === edit.messageId) ?? -1;
+    if (index < 0) {
+      toast.error(t("error.openChat"));
+      return;
+    }
+    const keepMessages = index;
+    const keepUserTurns = view.messages
+      .slice(0, index)
+      .filter((message) => message.role === "user").length;
+    if (edit.origin !== LIVE && /^[0-9a-f-]{36}$/i.test(edit.origin)) {
+      try {
+        const response = await fetch("/api/chat/truncate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            threadId: edit.origin,
+            keepMessages,
+            keepUserTurns,
+          }),
+        });
+        if (!response.ok) {
+          const body = (await response.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(body?.error || t("error.openChat"));
+        }
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : t("error.openChat"));
+        return;
+      }
+    }
     patch(edit.origin, (thread) => {
-      const index = thread.messages.findIndex((message) => message.id === edit.messageId);
-      if (index < 0) return thread;
+      const at = thread.messages.findIndex((message) => message.id === edit.messageId);
+      if (at < 0) return thread;
       return {
         ...thread,
         modeId: edit.modeId,
@@ -1636,7 +1732,8 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
         command: null,
         queue: [],
         busy: false,
-        messages: thread.messages.slice(0, index),
+        messagesRevision: (thread.messagesRevision ?? 0) + 1,
+        messages: thread.messages.slice(0, at),
       };
     });
     runPrompt({
@@ -1674,18 +1771,18 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       return;
     }
     pendingEditRef.current = null;
-    applyEditAndRun(payload);
+    void applyEditAndRun(payload);
   }
 
   function buildPlan(input?: { path?: string | null }) {
     const origin = activeRef.current;
     const view = threads[origin];
     const rel = (input?.path || "").trim().replace(/^@/, "");
+    // Plain path (no leading @) so the user bubble matches normal messages — no mid-sentence path chip.
     const prompt = rel ? t("acp.buildPrompt", { path: rel }) : t("acp.buildPromptBare");
-    // Keep card in chronology; hide Build. New messages render below the frozen anchor.
+    // Keep card in chronology; hide Build. Build prompt always appends at the end of the thread.
+    // Never clear the composer draft — Build must not interrupt typing or the in-flight reply.
     setPlanPrompt((current) => (current ? { ...current, built: true } : current));
-    draftRef.current = "";
-    wipeDraftPersist(origin);
     const config = view
       ? withVisibleModels(view.configs, view.models, view.config, hiddenModels, catalogRef.current?.variants ?? []).config
       : {};
@@ -1699,15 +1796,12 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
       };
       patch(origin, (thread) => ({
         ...thread,
-        modeId: "agent",
-        draft: "",
-        photos: [],
-        command: null,
         queue: [...thread.queue, item],
       }));
       return;
     }
-    patch(origin, (thread) => ({ ...thread, modeId: "agent", draft: "", photos: [], command: null }));
+    // Switch mode for the build turn only — leave draft/photos/command untouched.
+    patch(origin, (thread) => ({ ...thread, modeId: "agent" }));
     runPrompt({ origin, text: prompt, photos: [], modeId: "agent", config });
   }
 

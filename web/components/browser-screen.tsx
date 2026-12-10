@@ -3,6 +3,7 @@
 import { PlusIcon, RotateCwIcon, SquareStackIcon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import { CursorWordmark } from "@/components/cursor-mark";
 import { useI18n } from "@/components/i18n-provider";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -15,6 +16,7 @@ import {
 } from "@/components/ui/sheet";
 import { Spinner } from "@/components/ui/spinner";
 import { onBrowserOpen } from "@/lib/browser-open";
+import { registerAppBackHandler } from "@/lib/stay-in-app-back";
 import { framePath, youtubeCatalog, youtubeEmbed } from "@/lib/frame-path";
 import { resolveAddress } from "@/lib/local-url";
 
@@ -130,10 +132,12 @@ function withVisit(page: Page, visit: Visit) {
   };
 }
 
-export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
+export function BrowserScreen({ onReveal, visible = true }: { onReveal: () => void; visible?: boolean }) {
   const { t } = useI18n();
   const [pages, setPages] = useState<Page[]>([blankPage("home")]);
   const [active, setActive] = useState("home");
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
   const [tabsOpen, setTabsOpen] = useState(false);
   const [results, setResults] = useState<Record<string, ResultState>>({});
   const [feeds, setFeeds] = useState<Record<string, FeedState>>({});
@@ -171,6 +175,32 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
     if (!page || !visit || visit.kind === "home") return;
     patch(page.id, (item) => ({ ...item, stamp: item.stamp + 1 }));
   }
+
+  function goBackInPage(): boolean {
+    const current = pagesRef.current.find((item) => item.id === active) ?? pagesRef.current[0];
+    if (!current || current.index <= 0) return false;
+    const index = current.index - 1;
+    const prior = current.visits[index];
+    if (!prior) return false;
+    patch(current.id, (item) => ({
+      ...item,
+      index,
+      title: visitTitle(prior),
+      draft: visitDraft(prior),
+    }));
+    return true;
+  }
+
+  useEffect(() => {
+    return registerAppBackHandler(() => {
+      if (!visibleRef.current) return false;
+      if (challengeUrl) {
+        setChallengeUrl(null);
+        return true;
+      }
+      return goBackInPage();
+    });
+  }, [challengeUrl, active, pages]);
 
   function add() {
     const id = crypto.randomUUID();
@@ -518,9 +548,28 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto bg-background">
           {visit.kind === "home" ? (
-            <div className="flex flex-col gap-3 px-6 py-16 text-center text-sm text-muted-foreground">
-              <p>{t("browser.empty")}</p>
-              <p className="text-xs">{t("browser.searchHint")}</p>
+            <div className="flex min-h-full flex-col items-center justify-center gap-5 px-6 py-10">
+              <CursorWordmark markClassName="size-8 shrink-0" />
+              <p className="max-w-xs text-center text-sm text-muted-foreground">{t("browser.homeHint")}</p>
+              <div className="flex max-w-sm flex-wrap items-center justify-center gap-2">
+                {[
+                  { label: "cursor.com", url: "https://cursor.com" },
+                  { label: "Docs", url: "https://cursor.com/docs" },
+                  { label: "GitHub", url: "https://github.com" },
+                  { label: "DuckDuckGo", url: "https://duckduckgo.com" },
+                ].map((chip) => (
+                  <Button
+                    key={chip.url}
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="rounded-full"
+                    onClick={() => place(chip.url)}
+                  >
+                    {chip.label}
+                  </Button>
+                ))}
+              </div>
             </div>
           ) : found?.status === "loading" && found.items.length === 0 ? (
             <div className="flex justify-center py-16">
@@ -535,7 +584,7 @@ export function BrowserScreen({ onReveal }: { onReveal: () => void }) {
               {found?.source ? (
                 <p className="px-3 py-1 text-[11px] text-muted-foreground">
                   {t("browser.source", {
-                    source: found.source === "google" ? "Google" : found.source === "bing" ? "Bing" : "DuckDuckGo",
+                    source: found.source === "bing" ? "Bing" : "DuckDuckGo",
                   })}
                 </p>
               ) : null}
