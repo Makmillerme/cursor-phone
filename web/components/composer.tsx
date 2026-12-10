@@ -333,17 +333,22 @@ export function Composer({
     const field = (compact ? areaRef.current : fieldRef.current) as HTMLElement | null;
     if (!field) return;
     // Avoid height:auto / 0 while focused — Android WebView blurs and hides the keyboard.
-    const min = compact ? 48 : 48;
+    const min = 48;
     const max = compact ? 128 : MAX_HEIGHT;
     const focused = document.activeElement === field;
+    const empty = !text.trim();
     if (focused) {
-      const needed = Math.min(Math.max(field.scrollHeight, min), max);
-      const current = Number.parseFloat(field.style.height) || field.offsetHeight;
-      if (needed > current + 1) field.style.height = `${needed}px`;
+      if (empty) {
+        field.style.height = `${min}px`;
+        return;
+      }
+      // Pin to min then measure so shrink works; concrete px avoids Android blur from height:auto.
+      field.style.height = `${min}px`;
+      field.style.height = `${Math.min(Math.max(field.scrollHeight, min), max)}px`;
       return;
     }
     field.style.height = "auto";
-    const next = Math.min(Math.max(field.scrollHeight, min), max);
+    const next = empty ? min : Math.min(Math.max(field.scrollHeight, min), max);
     field.style.height = `${next}px`;
   }, [text, compact]);
 
@@ -386,6 +391,8 @@ export function Composer({
       )}
       onSubmit={(event) => {
         event.preventDefault();
+        // Never send while generating — Stop must not race into submit.
+        if (busy) return;
         const submitter = (event.nativeEvent as SubmitEvent).submitter;
         if (!(submitter instanceof HTMLButtonElement)) return;
         if (submitter.dataset.send !== "true") return;
@@ -780,32 +787,28 @@ export function Composer({
             blurComposerField();
           }}
         />
-        {busy ? (
-          <Button
-            type="button"
-            size="icon"
-            className={cn("shrink-0", compact ? "size-9" : "size-11")}
-            tabIndex={-1}
-              onPointerDown={preserveKeyboardOnToolbarPointer}
-            onClick={onStop}
-          >
-            <SquareIcon className="size-4" />
-            <span className="sr-only">{t("chat.stop")}</span>
-          </Button>
-        ) : (
-          <Button
-            type="submit"
-            data-send="true"
-            size="icon"
-            className={cn("shrink-0", compact ? "size-9" : "size-11")}
-            disabled={!sendEnabled}
-            tabIndex={-1}
-              onPointerDown={preserveKeyboardOnToolbarPointer}
-          >
-            {icon}
-            <span className="sr-only">{label}</span>
-          </Button>
-        )}
+        <Button
+          type="button"
+          data-send={busy ? undefined : "true"}
+          size="icon"
+          className={cn("shrink-0", compact ? "size-9" : "size-11")}
+          disabled={!busy && !sendEnabled}
+          tabIndex={-1}
+          onPointerDown={preserveKeyboardOnToolbarPointer}
+          onClick={(event) => {
+            event.preventDefault();
+            if (busy) {
+              onStop?.();
+              return;
+            }
+            if (!sendEnabled) return;
+            onSubmit();
+            blurComposerField();
+          }}
+        >
+          {busy ? <SquareIcon className="size-4" /> : icon}
+          <span className="sr-only">{busy ? t("chat.stop") : label}</span>
+        </Button>
       </div>
       </div>
     </form>

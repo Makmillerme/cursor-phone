@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowDownIcon, ArrowUpIcon, FileIcon, PencilIcon, RotateCcwIcon, XIcon } from "lucide-react";
+import { ArrowDownIcon, ArrowUpIcon, CopyIcon, FileIcon, PencilIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -53,6 +53,26 @@ function composerModes(
   return rows;
 }
 
+function formatSentAt(at: number, locale: string) {
+  try {
+    return new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-GB", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date(at));
+  } catch {
+    const date = new Date(at);
+    const dd = String(date.getDate()).padStart(2, "0");
+    const mm = String(date.getMonth() + 1).padStart(2, "0");
+    const yyyy = date.getFullYear();
+    const hh = String(date.getHours()).padStart(2, "0");
+    const min = String(date.getMinutes()).padStart(2, "0");
+    return `${dd}.${mm}.${yyyy}, ${hh}:${min}`;
+  }
+}
+
 type UserChatMessage = Extract<ChatMessage, { role: "user" }>;
 
 const ChatMessageList = memo(function ChatMessageList({
@@ -65,10 +85,14 @@ const ChatMessageList = memo(function ChatMessageList({
   onRestore,
   onPreviewImage,
   editLabel,
+  copyLabel,
   restoreLabel,
   planPrompt,
   onPlanDone,
   onPlanBuild,
+  hasMoreOlder,
+  loadEarlierLabel,
+  onLoadEarlier,
 }: {
   messages: ChatMessage[];
   emptyLabel: string;
@@ -79,15 +103,38 @@ const ChatMessageList = memo(function ChatMessageList({
   onRestore: (turnId: string) => void;
   onPreviewImage: (next: { src: string; title?: string }) => void;
   editLabel: string;
+  copyLabel: string;
   restoreLabel: string;
   planPrompt: AcpPlanPrompt | null;
   onPlanDone: () => void;
   onPlanBuild: () => void;
+  hasMoreOlder: boolean;
+  loadEarlierLabel: string;
+  onLoadEarlier: () => void;
 }) {
+  const { t, locale } = useI18n();
   const slashCommands = useMemo(
     () => commands.map((item) => item.name).filter(Boolean),
     [commands],
   );
+  async function copyUserMessage(message: UserChatMessage) {
+    const time =
+      typeof message.startedAt === "number" && message.startedAt > 0
+        ? formatSentAt(message.startedAt, locale)
+        : "";
+    const parts = [message.text.trim(), time].filter(Boolean);
+    const payload = parts.join(String.fromCharCode(10) + String.fromCharCode(10));
+    if (!payload) {
+      toast.message(t("chat.copyFail"));
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(payload);
+      toast.success(t("chat.copyOk"));
+    } catch {
+      toast.error(t("chat.copyFail"));
+    }
+  }
   const planAnchorMissing =
     Boolean(planPrompt) &&
     Boolean(planPrompt?.afterMessageId) &&
@@ -108,6 +155,13 @@ const ChatMessageList = memo(function ChatMessageList({
   ) : null;
   return (
     <>
+      {hasMoreOlder ? (
+        <div className="flex justify-center pb-1">
+          <Button type="button" size="sm" variant="ghost" className="rounded-full text-xs text-muted-foreground" onClick={onLoadEarlier}>
+            {loadEarlierLabel}
+          </Button>
+        </div>
+      ) : null}
       {messages.length === 0 ? (
         <p className="px-2 py-16 text-center text-sm text-muted-foreground">{emptyLabel}</p>
       ) : null}
@@ -200,6 +254,16 @@ const ChatMessageList = memo(function ChatMessageList({
                       variant="ghost"
                       size="icon-xs"
                       className="shrink-0 text-muted-foreground"
+                      onClick={() => void copyUserMessage(message)}
+                    >
+                      <CopyIcon className="size-3.5" />
+                      <span className="sr-only">{copyLabel}</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      className="shrink-0 text-muted-foreground"
                       onClick={() => beginEdit(message)}
                     >
                       <PencilIcon className="size-3.5" />
@@ -270,6 +334,8 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
     buildPlan,
     editAndResend,
     hydrateActive,
+    hasMoreOlder,
+    loadEarlierMessages,
     askPrompt,
     planPrompt,
     permissionPrompt,
@@ -574,6 +640,7 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
             onRestore={(turnId) => setRestoreTurnId(turnId || null)}
             onPreviewImage={setPreviewImage}
             editLabel={t("chat.edit")}
+            copyLabel={t("chat.copy")}
             restoreLabel={t("chat.restoreFiles")}
             planPrompt={planPrompt}
             onPlanDone={clearPlan}
@@ -583,6 +650,9 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
               jumpToBottom();
               requestAnimationFrame(() => jumpToBottom());
             }}
+            hasMoreOlder={hasMoreOlder}
+            loadEarlierLabel={t("chat.loadEarlier")}
+            onLoadEarlier={() => void loadEarlierMessages()}
           />
         </div>
       </div>

@@ -7,7 +7,6 @@ import { toast } from "sonner";
 import { useChatModel } from "@/components/chat-model";
 import { useI18n } from "@/components/i18n-provider";
 import { SettingsSheet } from "@/components/settings-sheet";
-import type { TranscriptMessage } from "@/lib/chat-record";
 import { forgetThread, loadThreads, peekThreads, prefetchSheets, restoreThread, subscribeThreads, type CachedThread } from "@/lib/sheet-data";
 import { Button } from "@/components/ui/button";
 import {
@@ -29,14 +28,6 @@ import {
   SheetTitle,
   SheetTrigger,
 } from "@/components/ui/sheet";
-
-export type Thread = {
-  id: string;
-  title: string;
-  updatedAt: string;
-  prompts: string[];
-  messages?: TranscriptMessage[];
-};
 
 function when(value: string, locale: string) {
   if (!value) return "";
@@ -83,7 +74,7 @@ function ContextTokenBadge() {
 
 export function ThreadSheet({ onLoggedOut }: { onLoggedOut?: () => void }) {
   const { t, locale } = useI18n();
-  const { activeId, busyIds, openThread, createThread, removeThread, models } = useChatModel();
+  const { activeId, busyIds, openThread, createThread, removeThread, models, hydrateActive } = useChatModel();
   const [open, setOpen] = useState(false);
   const [threads, setThreads] = useState<CachedThread[]>(() => peekThreads());
   const [pending, setPending] = useState(false);
@@ -116,24 +107,13 @@ export function ThreadSheet({ onLoggedOut }: { onLoggedOut?: () => void }) {
     }
   }
 
-  async function choose(thread: CachedThread) {
-    setPending(true);
-    try {
-      const response = await fetch(`/api/threads?id=${encodeURIComponent(thread.id)}`, {
-        cache: "no-store",
-      });
-      const body = (await response.json()) as { thread?: Thread; error?: string };
-      if (!response.ok || !body.thread) {
-        throw new Error(body.error || t("threads.errorLoad"));
-      }
-      const full = body.thread;
-      openThread(full.id, full.prompts, (full.messages as TranscriptMessage[] | undefined) ?? []);
-      setOpen(false);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : t("threads.errorLoad"));
-    } finally {
-      setPending(false);
-    }
+  function choose(thread: CachedThread) {
+    // Instant switch from list cache; messages hydrate in background (tail).
+    openThread(thread.id, thread.prompts ?? [], []);
+    setOpen(false);
+    void hydrateActive({ force: true }).catch(() => {
+      toast.error(t("threads.errorLoad"));
+    });
   }
 
   async function confirmDelete() {

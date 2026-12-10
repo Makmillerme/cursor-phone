@@ -171,7 +171,21 @@ function renderTokens(root: HTMLElement, value: string, commandNames: string[]) 
     chip.textContent = `/${token.name}`;
     root.appendChild(chip);
   }
-  if (!root.childNodes.length) root.appendChild(document.createTextNode(""));
+  // Keep truly empty so placeholder (data-empty) can show — no leftover text/br nodes.
+}
+
+function isVisuallyEmpty(value: string) {
+  return !value.replace(/ /g, " ").trim();
+}
+
+function syncEmptyState(el: HTMLElement, value: string) {
+  if (isVisuallyEmpty(value)) {
+    if (el.childNodes.length) el.replaceChildren();
+    el.setAttribute("data-empty", "");
+    return true;
+  }
+  el.removeAttribute("data-empty");
+  return false;
 }
 
 export function ComposerChipsField({
@@ -210,7 +224,10 @@ export function ComposerChipsField({
       skipSync.current = false;
       return;
     }
-    if (serializeNode(el) === value) return;
+    if (serializeNode(el) === value) {
+      syncEmptyState(el, value);
+      return;
+    }
     const hinted = caretHintRef?.current;
     if (hinted != null && caretHintRef) caretHintRef.current = null;
     const caret =
@@ -220,7 +237,9 @@ export function ComposerChipsField({
           ? caretOffset(el)
           : value.length;
     renderTokens(el, value, commandNames);
-    if (document.activeElement === el || hinted != null) placeCaret(el, caret);
+    const empty = syncEmptyState(el, value);
+    if (!empty && (document.activeElement === el || hinted != null)) placeCaret(el, caret);
+    else if (empty && document.activeElement === el) placeCaret(el, 0);
   }, [value, namesKey, commandNames, caretHintRef]);
 
   return (
@@ -234,9 +253,10 @@ export function ComposerChipsField({
       data-gramm="false"
       data-gramm_editor="false"
       data-placeholder={placeholder || ""}
+      {...(isVisuallyEmpty(value) ? { "data-empty": "" as const } : {})}
       className={cn(
         "field-sizing-fixed w-full min-w-0 overflow-y-auto touch-pan-y whitespace-pre-wrap break-words px-3 text-base leading-6 outline-none",
-        "empty:before:pointer-events-none empty:before:text-muted-foreground empty:before:content-[attr(data-placeholder)]",
+        "data-[empty]:before:pointer-events-none data-[empty]:before:text-muted-foreground data-[empty]:before:content-[attr(data-placeholder)]",
         compact ? "max-h-28 min-h-12 py-2.5" : "max-h-32 min-h-12 py-3",
         className,
       )}
@@ -246,7 +266,13 @@ export function ComposerChipsField({
         const el = localRef.current;
         if (!el) return;
         skipSync.current = true;
-        const next = serializeNode(el);
+        let next = serializeNode(el);
+        if (isVisuallyEmpty(next)) {
+          next = "";
+          syncEmptyState(el, next);
+        } else {
+          el.removeAttribute("data-empty");
+        }
         onChange(next);
         onCaret?.(caretOffset(el));
       }}
