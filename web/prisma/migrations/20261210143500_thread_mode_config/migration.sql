@@ -1,0 +1,3 @@
+-- AlterTable
+ALTER TABLE "Thread" ADD COLUMN "modeId" TEXT NOT NULL DEFAULT 'agent';
+ALTER TABLE "Thread" ADD COLUMN "config" TEXT NOT NULL DEFAULT '{}';

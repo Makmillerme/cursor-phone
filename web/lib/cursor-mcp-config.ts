@@ -114,7 +114,7 @@ export function builtinPhoneServer(): Record<string, unknown> {
   return {
     command: process.execPath,
     args: [script],
-    env: { CURSOR_MOBILE_API: api, CURSOR_PHONE_API: api },
+    env: { CURSOR_MOBILE_API: api },
   };
 }
 

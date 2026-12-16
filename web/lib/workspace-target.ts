@@ -2,7 +2,13 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameS
 import path from "node:path";
 
 import { mobileStateDir } from "@/lib/mobile-env";
-import { canonicalLocalWorkspacePath } from "@/lib/workspace-roots";
+import {
+  canonicalLocalWorkspacePath,
+  linuxCursorMobileRoot,
+  linuxProjectRoot,
+  winCursorMobileRoot,
+  winProjectRoot,
+} from "@/lib/workspace-roots";
 
 function stateDir() {
   return mobileStateDir();
@@ -124,6 +130,26 @@ function migrateWorkspaceStateDir(fromPath: string, toPath: string) {
   }
 }
 
+/** Only fold the old nested Project/cursormobile store into top-level cursormobile. */
+function legacyNestedCursorMobilePath() {
+  return process.platform === "win32"
+    ? path.join(winProjectRoot(), "cursormobile").replaceAll("\\", "/")
+    : path.join(linuxProjectRoot(), "cursormobile").replaceAll("\\", "/");
+}
+
+function preferredCursorMobilePath() {
+  return process.platform === "win32"
+    ? winCursorMobileRoot().replaceAll("\\", "/")
+    : linuxCursorMobileRoot().replaceAll("\\", "/");
+}
+
+function migrateLegacyCursorMobileStore(destKey: string) {
+  const nested = legacyNestedCursorMobilePath();
+  const preferred = preferredCursorMobilePath();
+  if (destKey.replaceAll("\\", "/") !== preferred) return;
+  migrateWorkspaceStateDir(nested, preferred);
+}
+
 export function getWorkspaceTarget(): WorkspaceTarget | null {
   try {
     const raw = readFileSync(activeWorkspaceFile(), "utf8");
@@ -154,7 +180,7 @@ export function getWorkspaceTarget(): WorkspaceTarget | null {
           /* ignore */
         }
       }
-      migrateWorkspaceStateDir("/root/Project/cursormobile", canonical.replaceAll("\\", "/"));
+      migrateLegacyCursorMobileStore(canonical.replaceAll("\\", "/"));
       return { kind: "local", path: canonical };
     }
     return null;
@@ -169,7 +195,7 @@ export function setLocalWorkspace(dir: string) {
   const rawKey = raw.replaceAll("\\", "/");
   const resolvedKey = resolved.replaceAll("\\", "/");
   if (rawKey !== resolvedKey) migrateWorkspaceStateDir(rawKey, resolvedKey);
-  migrateWorkspaceStateDir("/root/Project/cursormobile", resolvedKey);
+  migrateLegacyCursorMobileStore(resolvedKey);
   mkdirSync(stateDir(), { recursive: true });
   const target: LocalTarget = { kind: "local", path: resolved };
   writeFileSync(activeWorkspaceFile(), JSON.stringify(target, null, 2), "utf8");

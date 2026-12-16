@@ -2,6 +2,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 
 import { killHost } from "@/lib/acp-host";
+import { invalidateThreadList } from "@/lib/threads";
 import { stopAllSessions } from "@/lib/agent-session";
 import { recordGuiChange } from "@/lib/phone-change-log";
 import { closeAllPtys } from "@/lib/pty-hub";
@@ -20,6 +21,7 @@ function resetRuntimeForWorkspace() {
   stopAllSessions();
   killHost();
   closeAllPtys();
+  invalidateThreadList();
 }
 
 export async function GET() {

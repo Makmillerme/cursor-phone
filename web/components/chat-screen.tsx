@@ -330,6 +330,7 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
     pickConfig,
     addPhotos,
     removePhoto,
+    setDraftCaret,
     send,
     buildPlan,
     editAndResend,
@@ -412,18 +413,52 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
     scrollToBottom();
   }
 
+  async function hydrateEditPhoto(src: string, id: string, name: string): Promise<PreparedPhoto> {
+    if (src.includes(",")) {
+      const [header, data = ""] = src.split(",");
+      const mimeType = header.match(/data:([^;]+)/)?.[1] || "image/png";
+      return { id, src, name, mimeType, data };
+    }
+    try {
+      const response = await fetch(src);
+      const blob = await response.blob();
+      const mimeType = blob.type || "image/png";
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(reader.error ?? new Error("read failed"));
+        reader.readAsDataURL(blob);
+      });
+      const data = dataUrl.includes(",") ? dataUrl.split(",")[1] ?? "" : "";
+      return { id, src: dataUrl || src, name, mimeType, data };
+    } catch {
+      return { id, src, name, mimeType: "image/png", data: "" };
+    }
+  }
+
   function beginEdit(message: Extract<(typeof messages)[number], { role: "user" }>) {
     setEditingId(message.id);
     setEditDraft(message.text);
-    setEditPhotos(
-      message.images.map((src, index) => ({
-        id: `edit-img-${message.id}-${index}`,
-        src,
-        name: message.files[index] || `image-${index + 1}`,
-        mimeType: "image/png",
-        data: src.includes(",") ? src.split(",")[1] ?? "" : "",
-      })),
-    );
+    const placeholders = message.images.map((src, index) => ({
+      id: `edit-img-${message.id}-${index}`,
+      src,
+      name: message.files[index] || `image-${index + 1}`,
+      mimeType: "image/png",
+      data: src.includes(",") ? src.split(",")[1] ?? "" : "",
+    }));
+    setEditPhotos(placeholders);
+    void Promise.all(
+      message.images.map((src, index) =>
+        hydrateEditPhoto(src, `edit-img-${message.id}-${index}`, message.files[index] || `image-${index + 1}`),
+      ),
+    ).then((hydrated) => {
+      setEditPhotos((current) => {
+        // Only apply if still editing the same bubble.
+        if (current.length !== hydrated.length) return current;
+        if (!current.every((photo, i) => photo.id === hydrated[i]?.id)) return current;
+        return hydrated;
+      });
+    });
     setEditModeId(modeId);
     setEditConfig(config);
     setEditConfigs(configs);
@@ -585,18 +620,27 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden">
-      <TodosPanel todos={todos} />
-      {tasks.length > 0 ? (
-        <div className="border-b border-border px-3 py-2">
-          <ul className="flex flex-col gap-1">
-            {tasks.map((task) => (
-              <li key={task.id} className="text-xs text-muted-foreground">
-                [{task.status || "task"}] {task.description || task.prompt || task.id}
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
+      {/* When Plan card is open it already lists todos — skip sticky duplicate. */}
+      <TodosPanel todos={planPrompt ? [] : todos} />
+      {(() => {
+        if (planPrompt) return null;
+        const liveTasks = tasks.filter((task) => {
+          const status = (task.status || "task").toLowerCase();
+          return status !== "completed" && status !== "done" && status !== "cancelled";
+        });
+        if (liveTasks.length === 0) return null;
+        return (
+          <div className="border-b border-border px-3 py-2">
+            <ul className="flex flex-col gap-1">
+              {liveTasks.map((task) => (
+                <li key={task.id} className="min-w-0 text-xs text-muted-foreground wrap-anywhere">
+                  [{task.status || "task"}] {task.description || task.prompt || task.id}
+                </li>
+              ))}
+            </ul>
+          </div>
+        );
+      })()}
       {permissionPrompt ? (
         <PermissionChip
           requestId={permissionPrompt.requestId}
@@ -743,6 +787,7 @@ export function ChatScreen({ visible = true }: { visible?: boolean }) {
             values={editingId ? editConfig : config}
             onMode={editingId ? setEditModeId : setMode}
             onCommand={editingId ? setEditCommand : setCommand}
+            onCaret={editingId ? undefined : setDraftCaret}
             onConfig={editingId ? onEditConfig : setConfig}
             onAttach={editingId ? (files) => void attachEditPhotos(files) : addPhotos}
             onRemove={

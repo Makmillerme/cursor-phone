@@ -35,6 +35,138 @@ export CURSOR_MOBILE_WEB=$WEB_DIR
 export CURSOR_MOBILE_STATE=$STATE
 export CURSOR_AGENT_BIN=$AGENT
 export PATH="/root/.local/bin:/usr/bin:$PATH"
+CURSOR_AGENT_VERSIONS=${CURSOR_AGENT_VERSIONS:-/root/.local/share/cursor-agent/versions}
+CLI_CONFIG=${CLI_CONFIG:-/root/.cursor/cli-config.json}
+USER_MCP_JSON=${USER_MCP_JSON:-/root/.cursor/mcp.json}
+
+
+resolve_agent() {
+  local versions_dir=${CURSOR_AGENT_VERSIONS:-/root/.local/share/cursor-agent/versions}
+  local link=/root/.local/bin/agent
+  local preferred=${CURSOR_AGENT_BIN:-}
+  local latest="" candidate="" cur_ver=""
+
+  AGENT=""
+  if [[ -n $preferred && -x $preferred ]]; then
+    AGENT=$preferred
+  elif [[ -x $link ]]; then
+    AGENT=$(readlink -f "$link" 2>/dev/null || printf '%s' "$link")
+  elif command -v agent >/dev/null 2>&1; then
+    AGENT=$(command -v agent)
+  fi
+
+  if [[ -d $versions_dir ]]; then
+    latest=$(ls -1 "$versions_dir" 2>/dev/null | sort -V | tail -n 1 || true)
+    if [[ -n $latest && -x $versions_dir/$latest/cursor-agent ]]; then
+      candidate=$versions_dir/$latest/cursor-agent
+      if [[ -z $AGENT || ! -x $AGENT ]]; then
+        AGENT=$candidate
+      else
+        cur_ver=$(basename "$(dirname "$(readlink -f "$AGENT" 2>/dev/null || printf '%s' "$AGENT")")")
+        if [[ $cur_ver != "$latest" ]]; then
+          AGENT=$candidate
+        fi
+      fi
+      ln -sfn "$candidate" /root/.local/bin/agent
+      ln -sfn "$candidate" /root/.local/bin/cursor-agent 2>/dev/null || true
+    fi
+  fi
+
+  if [[ -z ${AGENT:-} || ! -x $AGENT ]]; then
+    echo "Cursor CLI не знайдено (очікував ~/.local/bin/agent або $versions_dir/*/cursor-agent)" >&2
+    return 1
+  fi
+  export CURSOR_AGENT_BIN=$AGENT
+}
+
+# Keep MCP + CLI usable after agent updates (stale versioned node paths, legacy cursor-phone).
+refresh_cli_side_effects() {
+  local agent_dir node_bin mcp
+  agent_dir=$(dirname "$(readlink -f "$AGENT" 2>/dev/null || printf '%s' "$AGENT")")
+  node_bin=$agent_dir/node
+  [[ -x $node_bin ]] || node_bin=/usr/bin/node
+  mcp=${USER_MCP_JSON:-/root/.cursor/mcp.json}
+  if [[ -f $mcp ]]; then
+    python3 - "$mcp" "$node_bin" <<'PY' || true
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+node_bin = sys.argv[2]
+try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+servers = data.get("mcpServers")
+if not isinstance(servers, dict):
+    raise SystemExit(0)
+changed = False
+if "cursor-phone" in servers:
+    del servers["cursor-phone"]
+    changed = True
+mobile = servers.get("cursor-mobile")
+if isinstance(mobile, dict):
+    env = mobile.get("env")
+    if isinstance(env, dict) and "CURSOR_PHONE_API" in env:
+        env.pop("CURSOR_PHONE_API", None)
+        changed = True
+seq = servers.get("sequential-thinking")
+if isinstance(seq, dict):
+    cmd = str(seq.get("command") or "")
+    if "/cursor-agent/versions/" in cmd and cmd != node_bin:
+        seq["command"] = node_bin
+        changed = True
+if changed:
+    data["mcpServers"] = servers
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+  fi
+}
+
+# Practical TUI defaults: Run Everything + standard UI (not zen allowlist).
+ensure_practical_cli_config() {
+  local cfg=${CLI_CONFIG:-/root/.cursor/cli-config.json}
+  [[ -f $cfg ]] || return 0
+  python3 - "$cfg" <<'PY' || true
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+changed = False
+if data.get("approvalMode") != "unrestricted":
+    data["approvalMode"] = "unrestricted"
+    changed = True
+display = data.setdefault("display", {})
+if not isinstance(display, dict):
+    display = {}
+    data["display"] = display
+if display.get("mode") != "standard":
+    display["mode"] = "standard"
+    changed = True
+if display.get("showStatusIndicators") is not True:
+    display["showStatusIndicators"] = True
+    changed = True
+if data.get("autoAcceptWebSearch") is not True:
+    data["autoAcceptWebSearch"] = True
+    changed = True
+perms = data.setdefault("permissions", {})
+if not isinstance(perms, dict):
+    perms = {}
+    data["permissions"] = perms
+allow = perms.setdefault("allow", [])
+if not isinstance(allow, list):
+    allow = []
+    perms["allow"] = allow
+for pat in ("Shell(**)", "Mcp(**)"):
+    if pat not in allow:
+        allow.append(pat)
+        changed = True
+if changed:
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+}
 
 usage() {
   cat <<'EOF'
@@ -47,7 +179,7 @@ usage() {
 
 Додатково:
   start cursor status       стан host / dev / serve
-  start cursor tui          чат у терміналі (agent CLI)
+  start cursor tui          чат у терміналі (актуальний Cursor CLI, Run Everything)
   start cursor dev          next dev preview :3001
   start cursor dev stop     зупинити лише dev
   start cursor promote      те саме, що promote cursor (web-only bounce)
@@ -509,7 +641,14 @@ cmd_cursor() {
       open_page
       ;;
     tui)
-      exec "$AGENT" -c
+      # Cursor CLI interactive TUI (local). Do NOT pass -c: in this CLI -c == --cloud (deprecated).
+      # Always re-resolve newest versions/*/cursor-agent so updates keep working.
+      resolve_agent || return 1
+      refresh_cli_side_effects || true
+      ensure_practical_cli_config || true
+      shift || true
+      # --force/--yolo = Run Everything; --approve-mcps; --trust = no workspace prompt
+      exec "$AGENT" --force --approve-mcps --trust "$@"
       ;;
     web)
       run_web_foreground

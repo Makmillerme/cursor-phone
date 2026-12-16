@@ -28,9 +28,7 @@ export function phoneBrowserEnv(): Record<string, string> {
   const api = apiBase();
   const env: Record<string, string> = {
     CURSOR_MOBILE_API: api,
-    CURSOR_PHONE_API: api,
     CURSOR_MOBILE_NODE: process.execPath,
-    CURSOR_PHONE_NODE: process.execPath,
     // Prefer Mobile routing; wrappers never launch the OS browser.
     BROWSER: existsSync(browser) ? browser : "",
     NO_OPEN_BROWSER: "1",

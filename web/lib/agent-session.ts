@@ -200,6 +200,7 @@ function isHeldError(error: unknown) {
   return /held_by_other_process|held by other|already open|invalid request/i.test(message);
 }
 
+
 function optionValue(value: unknown) {
   if (typeof value === "string") return value;
   if (value && typeof value === "object" && typeof (value as { value?: unknown }).value === "string") {
@@ -456,20 +457,15 @@ class AgentSession {
     if (this.resumeId && !this.fresh && !heldByOther(this.resumeId)) {
       const params = { ...sessionParams(), sessionId: this.resumeId };
       try {
-        let loaded: Json;
-        try {
-          loaded = await hostRequest("session/load", params, 180_000);
-        } catch (error) {
-          if (isHeldError(error)) throw error;
-          loaded = await hostRequest("session/resume", params, 180_000);
-        }
+        const loaded = await hostRequest("session/load", params, 180_000);
         this.captureSetup(loaded);
         markMcpBound();
         this.acpId = this.resumeId;
         this.sessionId = this.resumeId;
         return;
-      } catch (error) {
-        if (!isHeldError(error)) throw error;
+      } catch {
+        // Held, missing session, or unsupported resume → fork to session/new.
+        // Never call session/resume: current agent returns Method not found and hard-failed the turn.
         this.forked = true;
       }
     } else if (this.resumeId && !this.fresh) {

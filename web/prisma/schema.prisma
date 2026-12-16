@@ -1,0 +1,74 @@
+// Cursor Mobile app DB — SQLite via Prisma (chat/threads source of truth).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+/// Canonical workspace row. Aliases cover path flips (/root/cursormobile vs Project/…).
+model Workspace {
+  id        String   @id @default(cuid())
+  /// Resolved absolute path used as primary key for lookups.
+  path      String   @unique
+  /// JSON string array of alternate absolute paths.
+  aliases   String   @default("[]")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  threads   Thread[]
+  drafts    Draft[]
+}
+
+model Thread {
+  id           String    @id
+  workspaceId  String
+  title        String    @default("Новий тред")
+  /// Last ACP mode for this thread (agent/ask/plan/…).
+  modeId       String    @default("agent")
+  /// JSON snapshot of visible ACP config (model, reasoning_effort, fast, …).
+  config       String    @default("{}")
+  updatedAt    DateTime  @default(now())
+  deletedAt    DateTime?
+  /// JSON: { keepMessages, at } after edit/resend truncate.
+  conversationCut String?
+  workspace    Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  messages     Message[]
+  draft        Draft?
+
+  @@index([workspaceId, updatedAt])
+  @@index([workspaceId, deletedAt])
+}
+
+model Message {
+  id        String   @id @default(cuid())
+  threadId  String
+  seq       Int
+  role      String
+  text      String   @default("")
+  /// JSON: images, files, parts, thought, steps, startedAt, endedAt, clientId
+  payload   String   @default("{}")
+  createdAt DateTime @default(now())
+  thread    Thread   @relation(fields: [threadId], references: [id], onDelete: Cascade)
+
+  @@unique([threadId, seq])
+  @@index([threadId, seq])
+}
+
+model Draft {
+  threadId    String   @id
+  workspaceId String
+  text        String   @default("")
+  updatedAt   DateTime @updatedAt
+  thread      Thread   @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId])
+}
+
+model Meta {
+  key   String @id
+  value String @default("")
+}

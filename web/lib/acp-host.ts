@@ -172,9 +172,14 @@ async function startHost() {
   const target = requireWorkspaceTarget();
   const cwd = requireWorkspace();
   slot.workspaceKey = targetKey(target);
+  const settings = readPhoneSettings();
+  // Global CLI flags must precede the `acp` subcommand. Workspace is already
+  // chosen in the Mobile UI — always --trust; match TUI start for MCP/yolo.
+  const agentFlags = ["--trust", "--approve-mcps"];
+  if (settings.yoloMode) agentFlags.push("--force");
   let proc: ChildProcessWithoutNullStreams;
   if (target.kind === "ssh") {
-    const remote = remoteCdCommand(target.cwd, "exec agent acp");
+    const remote = remoteCdCommand(target.cwd, `exec agent ${agentFlags.join(" ")} acp`);
     proc = spawn("ssh", sshArgs(target, remote, false), {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
@@ -183,7 +188,7 @@ async function startHost() {
     }) as ChildProcessWithoutNullStreams;
   } else {
     const bin = agentBin();
-    proc = spawnScript(bin, ["acp"], {
+    proc = spawnScript(bin, [...agentFlags, "acp"], {
       cwd,
       env: {
         ...process.env,

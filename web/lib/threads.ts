@@ -13,6 +13,7 @@ import {
   requireWorkspace,
 } from "@/lib/runtime-config";
 import { workspacePathAliases } from "@/lib/workspace-roots";
+import { dbGetThread, dbListThreads, dbSoftDeleteThread, dbTouchThread, ensureJsonlImported } from "@/lib/chat-db";
 import { readMessages, readMessagesPage, removeMessages, renameMessages, TRANSCRIPT_OPEN_TAIL, truncateMessages } from "@/lib/transcript";
 
 export type Thread = {
@@ -21,6 +22,10 @@ export type Thread = {
   updatedAt: string;
   prompts: string[];
   messages: TranscriptMessage[];
+  /** Persisted ACP mode for this thread. */
+  modeId?: string;
+  /** Persisted ACP config snapshot (model / effort / fast). */
+  config?: Record<string, string>;
   /** After edit/resend: prefer phone transcript of this length over richer host. */
   conversationCut?: { keepMessages: number; at: number };
   /** True when open used a message tail and older turns exist on disk. */
@@ -289,6 +294,20 @@ function refreshThreadList(slot: ThreadListCache, key: string) {
 
 export async function listThreads(): Promise<Thread[]> {
   const key = requireWorkspace();
+  try {
+    const fromDb = await dbListThreads(key);
+    if (fromDb && fromDb.length > 0) {
+      const slot = threadListCache();
+      slot.key = key;
+      slot.value = fromDb.map((thread) => ({ ...thread, messages: [] as TranscriptMessage[] }));
+      slot.hasValue = true;
+      slot.at = Date.now();
+      writeThreadListSnapshot(key, slot.value);
+      return slot.value;
+    }
+  } catch {
+    // fall through to json/cache path
+  }
   const slot = threadListCache();
   if (slot.key !== key) {
     slot.key = key;
@@ -335,6 +354,28 @@ export type GetThreadOptions = {
 };
 
 export async function getThread(id: string, options?: GetThreadOptions): Promise<Thread | null> {
+  const key = requireWorkspace();
+  const tail =
+    options && "tail" in options
+      ? options.tail
+      : TRANSCRIPT_OPEN_TAIL;
+  try {
+    const fromDb = await dbGetThread(key, id, { tail });
+    if (fromDb) {
+      return {
+        id: fromDb.id,
+        title: fromDb.title,
+        updatedAt: fromDb.updatedAt,
+        prompts: fromDb.prompts,
+        messages: fromDb.messages,
+        modeId: fromDb.modeId,
+        config: fromDb.config,
+        hasMoreOlder: fromDb.hasMoreOlder,
+      };
+    }
+  } catch {
+    // fall through
+  }
   const listed = await listThreads();
   const summary = listed.find((item) => item.id === id);
   if (!summary) return null;
@@ -356,10 +397,6 @@ export async function getThread(id: string, options?: GetThreadOptions): Promise
     (value): value is string => Boolean(value),
   );
   const updatedAt = stamps.sort().at(-1) || summary.updatedAt;
-  const tail =
-    options && "tail" in options
-      ? options.tail
-      : TRANSCRIPT_OPEN_TAIL;
 
   return attachMessages(
     {
@@ -524,6 +561,7 @@ export async function touchThread(id: string, title = "Новий тред") {
   await mkdir(path.dirname(store), { recursive: true });
   await writeFile(store, JSON.stringify(threads.slice(0, 80), null, 2));
   upsertCachedThread(row);
+  await dbTouchThread(id, requireWorkspace(), row.title).catch(() => undefined);
   return row;
 }
 
@@ -612,6 +650,11 @@ export async function rememberThread(id: string, prompt: string) {
   await mkdir(path.dirname(store), { recursive: true });
   await writeFile(store, JSON.stringify(threads.slice(0, 80), null, 2));
   upsertCachedThread(row);
+  try {
+    await dbTouchThread(id, requireWorkspace(), row.title);
+  } catch {
+    // DB optional
+  }
 }
 
 export async function promptsFor(id: string) {
@@ -659,4 +702,5 @@ export async function deleteThread(id: string) {
   invalidateThreadList(id);
   await rm(path.join(HOST, id), { recursive: true, force: true });
   await removeMessages(id);
+  await dbSoftDeleteThread(id).catch(() => undefined);
 }

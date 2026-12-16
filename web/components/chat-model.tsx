@@ -7,7 +7,18 @@ import { useI18n } from "@/components/i18n-provider";
 import { prepareAttachment, type PreparedPhoto } from "@/components/photos";
 import { openInBrowser } from "@/lib/browser-open";
 import { logClientError } from "@/lib/client-log";
-import { clearComposerDraft, readComposerDraft, writeComposerDraft } from "@/lib/composer-draft";
+import { clearComposerDraft, hydrateComposerDraft, readComposerDraft, writeComposerDraft } from "@/lib/composer-draft";
+import {
+  flushWorkspacePrefsSync,
+  hydrateWorkspacePrefs,
+  persistLastModeId,
+  persistLastModelPrefs,
+  persistLastThreadId,
+  readLastModelPrefsLocal,
+  readLastModeIdLocal,
+  readLastThreadIdLocal,
+  type LastModelPrefs,
+} from "@/lib/workspace-prefs";
 import { findCatalogCommands } from "@/lib/composer-tokens";
 import { extractPlanPathFromText, isPlanMarkdownPath, parsePlanMarkdown } from "@/lib/plan-parse";
 import {
@@ -29,6 +40,7 @@ import type { MessageKey } from "@/lib/i18n";
 import {
   groupModelCatalog,
   isFamilyHidden,
+  modelNameKey,
   parseModelId,
   preferredEffort,
   resolveVariantId,
@@ -243,6 +255,7 @@ type ChatModel = {
   addPhotos: (files: FileList) => void;
   removePhoto: (id: string) => void;
   insert: (path: string) => void;
+  setDraftCaret: (pos: number) => void;
   send: () => void;
   /** Accept plan UX: switch to agent and start implementing. */
   buildPlan: (input?: { path?: string | null }) => void;
@@ -285,64 +298,24 @@ async function workspaceThreadKey() {
   }
 }
 
-function lastThreadStorageKey(workspace: string) {
-  return `cursor-mobile:last-thread:${workspace}`;
-}
-
-function lastModelStorageKey(workspace: string) {
-  return `cursor-mobile:last-model:${workspace}`;
-}
-
-type LastModelPrefs = {
-  model?: string;
-  reasoning_effort?: string;
-  fast?: string;
-};
-
 function readLastModelPrefs(workspace: string): LastModelPrefs {
-  try {
-    const raw = localStorage.getItem(lastModelStorageKey(workspace));
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as LastModelPrefs;
-    return {
-      model: typeof parsed.model === "string" ? parsed.model : undefined,
-      reasoning_effort:
-        typeof parsed.reasoning_effort === "string" ? parsed.reasoning_effort : undefined,
-      fast: typeof parsed.fast === "string" ? parsed.fast : undefined,
-    };
-  } catch {
-    return {};
-  }
+  return readLastModelPrefsLocal(workspace);
 }
 
-function writeLastModelPrefs(workspace: string, config: Record<string, string>) {
-  const payload: LastModelPrefs = {};
-  if (config.model) payload.model = config.model;
-  if (config.reasoning_effort) payload.reasoning_effort = config.reasoning_effort;
-  if (config.fast) payload.fast = config.fast;
-  if (!payload.model) return;
-  try {
-    localStorage.setItem(lastModelStorageKey(workspace), JSON.stringify(payload));
-  } catch {
-    /* ignore quota */
-  }
+function writeLastModelPrefs(workspace: string, config: Record<string, string>, threadId?: string) {
+  persistLastModelPrefs(workspace, config, threadId);
 }
 
 function readLastThreadId(workspace: string) {
-  try {
-    return localStorage.getItem(lastThreadStorageKey(workspace));
-  } catch {
-    return null;
-  }
+  return readLastThreadIdLocal(workspace);
 }
 
 function writeLastThreadId(workspace: string, id: string) {
-  if (!id || id === LIVE) return;
-  try {
-    localStorage.setItem(lastThreadStorageKey(workspace), id);
-  } catch {
-    /* ignore quota */
-  }
+  persistLastThreadId(workspace, id);
+}
+
+function writeLastModeId(workspace: string, modeId: string, threadId?: string) {
+  persistLastModeId(workspace, modeId, threadId);
 }
 
 type Translate = (key: MessageKey, vars?: Record<string, string | number>) => string;
@@ -421,7 +394,41 @@ function resolvePrefModel(catalog: Catalog, prefsModel: string | undefined) {
     const hit = catalog.models.find((item) => item.id === "default" || item.id === "auto");
     return hit?.id || "";
   }
-  return "";
+  // Alias families collapsed by groupModelCatalog (cursor-grok-4.6 ↔ grok-4.6).
+  const key = modelNameKey(raw);
+  const byName = catalog.models.find((item) => modelNameKey(item.id) === key || modelNameKey(item.name) === key);
+  return byName?.id || "";
+}
+
+/** Seed model/effort/fast from workspace last-model prefs (DB/LS). */
+function seedConfigFromPrefs(
+  config: Record<string, string>,
+  catalog: Catalog | null,
+  prefs: LastModelPrefs,
+  force = false,
+): Record<string, string> {
+  const seeded = { ...config };
+  if (!catalog) {
+    if ((force || !seeded.model?.trim()) && prefs.model) {
+      seeded.model = prefs.model;
+      if (prefs.reasoning_effort) seeded.reasoning_effort = prefs.reasoning_effort;
+      if (prefs.fast) seeded.fast = prefs.fast;
+    }
+    return seeded;
+  }
+  const prefModel = resolvePrefModel(catalog, prefs.model);
+  const empty = !seeded.model?.trim();
+  if (prefModel && (force || empty)) {
+    seeded.model = prefModel;
+    if (prefs.reasoning_effort) seeded.reasoning_effort = prefs.reasoning_effort;
+    if (prefs.fast) seeded.fast = prefs.fast;
+  } else {
+    if (!seeded.reasoning_effort?.trim() && prefs.reasoning_effort) {
+      seeded.reasoning_effort = prefs.reasoning_effort;
+    }
+    if (!seeded.fast?.trim() && prefs.fast) seeded.fast = prefs.fast;
+  }
+  return seeded;
 }
 
 function applyCatalog(
@@ -432,19 +439,7 @@ function applyCatalog(
   forcePrefs = false,
 ): ThreadView {
   const acpModel = thread.configs.find((item) => item.id === "model")?.currentValue ?? "";
-  const seeded: Record<string, string> = { ...thread.config };
-  const prefModel = resolvePrefModel(catalog, prefs.model);
-  const empty = !seeded.model?.trim();
-  if (prefModel && (forcePrefs || empty)) {
-    seeded.model = prefModel;
-    if (prefs.reasoning_effort) seeded.reasoning_effort = prefs.reasoning_effort;
-    if (prefs.fast) seeded.fast = prefs.fast;
-  } else {
-    if (!seeded.reasoning_effort?.trim() && prefs.reasoning_effort) {
-      seeded.reasoning_effort = prefs.reasoning_effort;
-    }
-    if (!seeded.fast?.trim() && prefs.fast) seeded.fast = prefs.fast;
-  }
+  const seeded = seedConfigFromPrefs(thread.config, catalog, prefs, forcePrefs);
   const next = pickerFromCatalog(catalog, t, seeded, seeded.model || acpModel);
   return { ...thread, models: next.models, configs: next.configs, config: next.config };
 }
@@ -582,6 +577,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
   const busyRef = useRef(new Set<string>());
   const workspaceKeyRef = useRef("default");
   const draftRef = useRef("");
+  const draftCaretRef = useRef<number | null>(null);
   const draftTimerRef = useRef<number | null>(null);
   const threadsRef = useRef(threads);
   threadsRef.current = threads;
@@ -644,6 +640,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
         draftTimerRef.current = null;
       }
       writeComposerDraft(workspaceKeyRef.current, activeRef.current, draftRef.current);
+      flushWorkspacePrefsSync();
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") flush();
@@ -727,7 +724,9 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
   }
 
   function setMode(id: string) {
-    patch(activeRef.current, (thread) => ({ ...thread, modeId: id }));
+    const threadId = activeRef.current;
+    patch(threadId, (thread) => ({ ...thread, modeId: id }));
+    void workspaceThreadKey().then((workspace) => writeLastModeId(workspace, id, threadId === LIVE ? undefined : threadId));
   }
 
   function setCommand(name: string | null) {
@@ -754,7 +753,10 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
         reasoning_effort: snapshot.reasoning_effort,
         fast: snapshot.fast,
       };
-      void workspaceThreadKey().then((workspace) => writeLastModelPrefs(workspace, snapshot));
+      const threadId = activeRef.current;
+      void workspaceThreadKey().then((workspace) =>
+        writeLastModelPrefs(workspace, snapshot, threadId === LIVE ? undefined : threadId),
+      );
     }
   }
 
@@ -814,7 +816,13 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     const grouped =
       catalogRef.current ??
       (setupModels && setupModels.length > 0 ? groupModelCatalog(setupModels, acpModel) : null);
-    const config = { ...thread.config };
+    // Workspace last-model (DB) beats ACP session default when thread has no saved model.
+    const config = seedConfigFromPrefs(
+      { ...thread.config },
+      grouped ?? catalogRef.current,
+      prefsRef.current,
+      !thread.config.model?.trim(),
+    );
     if (grouped) {
       if (!catalogRef.current) catalogRef.current = grouped;
       else if (catalogRef.current) {
@@ -824,7 +832,8 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
           models: fillContext(catalogRef.current.models, contextSource),
         };
       }
-      const next = pickerFromCatalog(grouped, t, config, acpModel);
+      // Prefer seeded prefs model over ACP currentValue as picker fallback.
+      const next = pickerFromCatalog(grouped, t, config, config.model || acpModel);
       return {
         ...thread,
         modes: setup.modes && setup.modes.length > 0 ? setup.modes : thread.modes,
@@ -864,7 +873,13 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
         commands?: SessionCommand[];
       };
       if (!response.ok) throw new Error(body.error || t("error.modes"));
-      patch(origin, (thread) => withSetup(thread, body));
+      patch(origin, (thread) => {
+        const setup = withSetup(thread, body);
+        const catalog = catalogRef.current;
+        if (!catalog || !prefsRef.current.model) return setup;
+        // Re-assert last-model after ACP options so session default cannot stick.
+        return applyCatalog(setup, catalog, t, prefsRef.current, true);
+      });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("error.modes"));
     }
@@ -901,13 +916,23 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     })();
   }
 
+  function setDraftCaret(pos: number) {
+    const safe = Number.isFinite(pos) ? Math.max(0, Math.floor(pos)) : 0;
+    draftCaretRef.current = safe;
+  }
+
   function insert(path: string) {
     const clean = path.trim();
     if (!clean) return;
     const token = clean.startsWith("@") ? clean : `@${clean}`;
     patch(activeRef.current, (thread) => {
-      const draft = thread.draft.trimEnd();
-      const next = draft ? `${draft} ${token}` : token;
+      const draft = thread.draft;
+      const at = Math.min(Math.max(draftCaretRef.current ?? draft.length, 0), draft.length);
+      const padLeft = at > 0 && !/\s/.test(draft.charAt(at - 1)) ? " " : "";
+      const padRight = at < draft.length && !/\s/.test(draft.charAt(at)) ? " " : "";
+      const chunk = `${padLeft}${token}${padRight}`;
+      const next = `${draft.slice(0, at)}${chunk}${draft.slice(at)}`;
+      draftCaretRef.current = at + chunk.length;
       draftRef.current = next;
       return { ...thread, draft: next };
     });
@@ -994,10 +1019,11 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     setPermissionPrompt(null);
     touchRecent(id);
     const cachedDraft = readComposerDraft(workspaceKeyRef.current, id);
-    void workspaceThreadKey().then((workspace) => {
+    void workspaceThreadKey().then(async (workspace) => {
       workspaceKeyRef.current = workspace;
       writeLastThreadId(workspace, id);
-      const saved = readComposerDraft(workspace, id);
+      const saved =
+        readComposerDraft(workspace, id) || (await hydrateComposerDraft(workspace, id));
       if (!saved || activeRef.current !== id) return;
       if (!draftRef.current.trim()) draftRef.current = saved;
       setThreads((current) => {
@@ -1052,12 +1078,20 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
           messages?: TranscriptMessage[];
           updatedAt?: string;
           hasMoreOlder?: boolean;
+          modeId?: string;
+          config?: Record<string, string>;
         };
       };
       const prompts = body.thread?.prompts ?? [];
       const replay = (body.thread?.messages ?? []) as TranscriptMessage[];
       const updatedAt = typeof body.thread?.updatedAt === "string" ? body.thread.updatedAt : "";
       const hasMoreOlder = Boolean(body.thread?.hasMoreOlder) && !opts?.full;
+      const remoteModeId =
+        typeof body.thread?.modeId === "string" && body.thread.modeId
+          ? body.thread.modeId
+          : "";
+      const remoteConfig =
+        body.thread?.config && typeof body.thread.config === "object" ? body.thread.config : null;
       if (replay.length === 0 && prompts.length === 0) return;
       setThreads((current) => {
         const view = current[id];
@@ -1078,27 +1112,52 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
           "";
         const keepPhotos = view?.photos ?? [];
         if (keepDraft && !draftRef.current.trim()) draftRef.current = keepDraft;
+        const applyPrefs = <T extends { modeId: string; config: Record<string, string> }>(thread: T): T => {
+          const mergedConfig =
+            remoteConfig && Object.keys(remoteConfig).length > 0
+              ? { ...thread.config, ...remoteConfig }
+              : { ...thread.config };
+          const catalog = catalogRef.current;
+          const seeded = seedConfigFromPrefs(
+            mergedConfig,
+            catalog,
+            prefsRef.current,
+            !mergedConfig.model?.trim(),
+          );
+          const withPicker =
+            catalog && seeded.model
+              ? pickerFromCatalog(catalog, t, seeded, seeded.model)
+              : null;
+          return {
+            ...thread,
+            modeId: remoteModeId || thread.modeId || readLastModeIdLocal(workspaceKeyRef.current) || "agent",
+            config: withPicker?.config ?? seeded,
+            ...(withPicker
+              ? { configs: withPicker.configs, models: withPicker.models }
+              : {}),
+          };
+        };
         if (!view || (view.messages.length === 0 && !view.busy && view.queue.length === 0)) {
           // fresh() starts with draft:"" — must not wipe composer while loading messages.
           return {
             ...current,
-            [id]: {
+            [id]: applyPrefs({
               ...fresh(prompts, replay),
               draft: keepDraft,
               photos: keepPhotos,
               hasMoreOlder,
               hydratedUpdatedAt: updatedAt || view?.hydratedUpdatedAt,
-            },
+            }),
           };
         }
         const next = mergeReplay(view, replay);
-        const merged = {
+        const merged = applyPrefs({
           ...next,
           draft: next.draft.trim() ? next.draft : keepDraft,
           photos: next.photos?.length ? next.photos : keepPhotos,
           hasMoreOlder: opts?.full ? false : hasMoreOlder || Boolean(next.hasMoreOlder),
           hydratedUpdatedAt: updatedAt || next.hydratedUpdatedAt,
-        };
+        });
         if (
           merged === view ||
           (next === view &&
@@ -1180,14 +1239,26 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
         catalogRef.current = catalog;
         const workspace = await workspaceThreadKey();
         if (cancelled) return;
-        const prefs = readLastModelPrefs(workspace);
+        const hydrated = await hydrateWorkspacePrefs(workspace);
+        if (cancelled) return;
+        const prefs = hydrated.lastModel.model
+          ? hydrated.lastModel
+          : readLastModelPrefs(workspace);
         prefsRef.current = prefs;
+        const lastMode = hydrated.lastModeId || readLastModeIdLocal(workspace);
         setThreads((current) => {
           const next: Record<string, ThreadView> = {};
           for (const [id, thread] of Object.entries(current)) {
-            // LIVE / empty model: restore last pick (incl. Auto/`default`).
-            const force = id === LIVE || !thread.config.model?.trim();
-            next[id] = applyCatalog(thread, catalog, t, prefs, force);
+            // Always re-apply workspace last-model from DB/LS; prefsRef tracks user picks.
+            const force = Boolean(prefs.model);
+            const withCatalog = applyCatalog(thread, catalog, t, prefs, force);
+            next[id] = {
+              ...withCatalog,
+              modeId:
+                thread.modeId && thread.modeId !== "agent"
+                  ? thread.modeId
+                  : lastMode || withCatalog.modeId,
+            };
           }
           return next;
         });
@@ -1208,10 +1279,19 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     void (async () => {
       try {
         const workspace = await workspaceThreadKey();
+        const prefs = await hydrateWorkspacePrefs(workspace);
+        if (cancelled) return;
+        prefsRef.current = prefs.lastModel.model
+          ? prefs.lastModel
+          : readLastModelPrefs(workspace);
+        if (prefs.lastModeId) {
+          // Seed LIVE mode before open so withSetup/fresh see workspace last-mode.
+          patch(LIVE, (thread) => ({ ...thread, modeId: prefs.lastModeId || thread.modeId }));
+        }
         const rows = await loadThreads();
         if (cancelled) return;
         if (rows.length > 0) {
-          const preferred = readLastThreadId(workspace);
+          const preferred = prefs.lastThreadId || readLastThreadId(workspace);
           const pick = rows.find((thread) => thread.id === preferred) ?? rows[0];
           if (!pick || activeRef.current !== LIVE) return;
           workspaceKeyRef.current = workspace;
@@ -2017,6 +2097,7 @@ export function ChatProvider({ children, autoNew = false }: { children: ReactNod
     addPhotos,
     removePhoto,
     insert,
+    setDraftCaret,
     send,
     buildPlan,
     stop,

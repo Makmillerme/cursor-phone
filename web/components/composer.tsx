@@ -106,6 +106,7 @@ type ComposerProps = {
   onMode: (id: string) => void;
   onConfig: (id: string, value: string) => void;
   onCommand: (name: string | null) => void;
+  onCaret?: (pos: number) => void;
   spellCheck?: boolean;
   compact?: boolean;
 };
@@ -161,6 +162,7 @@ export function Composer({
   onMode,
   onConfig,
   onCommand,
+  onCaret,
   compact = false,
 }: ComposerProps) {
   const { t } = useI18n();
@@ -242,6 +244,7 @@ export function Composer({
 
   function syncCaret(next = caret) {
     setCaret(next);
+    onCaret?.(next);
   }
 
   function measureSoftKeyboardOpen() {
@@ -566,7 +569,10 @@ export function Composer({
             imeVisibleRef.current = false;
             setMenuDismissed(true);
           }}
-          onCaret={(pos) => setCaret(pos)}
+          onCaret={(pos) => {
+            setCaret(pos);
+            onCaret?.(pos);
+          }}
           onKeyDown={(event) => {
             if (event.key === "Escape" && showMenu) {
               event.preventDefault();

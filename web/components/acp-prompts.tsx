@@ -149,8 +149,8 @@ export function PlanPrompt({
   useEffect(() => {
     acceptedRef.current = requestId <= 0;
   }, [requestId]);
-  // Preview = plan body only (overview is Cursor meta; do not repeat under the title).
-  const previewSource = plan.trim();
+  // Prefer overview blurb; fall back to plan body. Avoid starting mid-word in the card.
+  const previewSource = (overview?.trim() || plan.trim());
   const preview = previewSource.slice(0, 480);
   const truncated = previewSource.length > preview.length;
 
@@ -253,16 +253,16 @@ export function PlanPrompt({
   if (!open) return null;
 
   return (
-    <div className="mb-1 flex flex-col gap-3 rounded-2xl border border-border/80 bg-muted/25 p-3">
-      <p className="text-sm font-semibold text-foreground">{name || t("acp.planTitle")}</p>
-      <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded-xl border border-border/60 bg-background/60 p-3 font-sans text-[13px] leading-5 text-foreground/90">
+    <div className="mb-1 flex min-w-0 flex-col gap-3 overflow-hidden rounded-2xl border border-border/80 bg-muted/25 p-3">
+      <p className="min-w-0 text-sm font-semibold text-foreground">{name || t("acp.planTitle")}</p>
+      <pre className="max-h-36 min-w-0 overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-words rounded-xl border border-border/60 bg-background/60 p-3 font-sans text-[13px] leading-5 text-foreground/90 [overflow-wrap:anywhere]">
         {preview || t("acp.planTitle")}
         {truncated ? "…" : ""}
       </pre>
       {todos.length > 0 ? (
-        <ul className="flex flex-col gap-1 text-[11px] text-muted-foreground">
+        <ul className="flex min-w-0 flex-col gap-1 text-[11px] text-muted-foreground">
           {todos.slice(0, 4).map((todo) => (
-            <li key={todo.id}>
+            <li key={todo.id} className="min-w-0 wrap-anywhere">
               [{todo.status}] {todo.content}
             </li>
           ))}

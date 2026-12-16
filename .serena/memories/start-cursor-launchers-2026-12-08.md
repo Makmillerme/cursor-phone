@@ -1,17 +1,17 @@
-# `start cursor` launchers (2026-12-08)
+# `start cursor` launchers (2026-12-08, updated 2026-12-10)
 
 ## Installed
-- Ubuntu: `~/.local/bin/start` → `/root/cursormobile/bin/start` (+ start-cursor/serena/sequential)
-- Termux `$PREFIX/bin`: regular files `start`, `start-cursor`, `start-serena`, `start-sequential` (copied, not symlinks)
-- State: `/root/.cursor-mobile` (`web.pid`, `web.log`, `url`)
-- App root: `/root/cursormobile`, web: `/root/cursormobile/web`
-- Env exported by dispatcher: `CURSOR_MOBILE_ROOT`, `CURSOR_MOBILE_WEB`, `CURSOR_MOBILE_STATE`, `CURSOR_AGENT_BIN`
+- Ubuntu: `~/.local/bin/start` → `/root/cursormobile/bin/start` (symlink; do not replace with file copy)
+- Also: start-cursor/serena/sequential/help/stop/promote* → bin/*
+- Termux `$PREFIX/bin`: regular files `start`, …; INNER=`/root/.local/bin/start`
+- State: `/root/.cursor-mobile`; app: `/root/cursormobile`
+- Env: `CURSOR_MOBILE_*`, `CURSOR_AGENT_BIN`
 
 ## Commands
-- `start cursor` / `start-cursor` — Next on `http://127.0.0.1:3000`, opens via `termux-open-url` from bare Termux
-- `start cursor stop|status|tui|web`
-- Agent: `/root/.local/bin/agent` (Grok Build unified)
+- `start cursor` — Next :3000 + open
+- `start cursor stop|status|tui|web|dev|promote`
+- **tui**: `exec "$AGENT"` — Cursor CLI interactive. Never pass `-c` (that is `--cloud` on Cursor; Grok used `-c` for chat).
+- Agent: `/root/.local/bin/agent` → cursor-agent versions dir
 
-## Verified
-- Production build present (`.next/BUILD_ID`)
-- Page responded HTTP 200 on :3000 after setup
+## Related
+- fix-start-cursor-tui-no-cloud-flag-2026-12-10

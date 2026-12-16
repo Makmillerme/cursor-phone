@@ -56,6 +56,7 @@ else
 fi
 
 echo "[promote-cursor] 2/3 rebuild (npm run build)..."
+export DATABASE_URL="${DATABASE_URL:-file:/root/.cursor-mobile/app.db}"
 (
   cd "$WEB_DIR"
   # Next 16 + Tailwind v4 need this loader; empty/partial node_modules breaks promote.

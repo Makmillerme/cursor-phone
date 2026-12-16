@@ -3,7 +3,8 @@ import path from "node:path";
 
 import type { TranscriptMessage, TranscriptPart, TranscriptStep } from "@/lib/chat-record";
 import { partsFromLegacy } from "@/lib/assistant-parts";
-import { phoneTranscriptsDir, stateDir } from "@/lib/runtime-config";
+import { dbAppendMessages, dbClearMessages, dbGetMessages, dbReplaceMessages, ensureJsonlImported } from "@/lib/chat-db";
+import { phoneTranscriptsDir, requireWorkspace, stateDir } from "@/lib/runtime-config";
 
 function fileFor(id: string, dir = phoneTranscriptsDir()) {
   if (!/^[0-9a-f-]{36}$/i.test(id)) return null;
@@ -190,6 +191,13 @@ function sliceTail(messages: TranscriptMessage[], tail: number | null | undefine
 
 /** Full transcript with orphan merge (edit/truncate/self-heal). */
 export async function readMessages(id: string): Promise<TranscriptMessage[] | null> {
+  try {
+    await ensureJsonlImported();
+    const page = await dbGetMessages(id, { tail: null });
+    if (page && page.messages.length > 0) return page.messages;
+  } catch {
+    // fall through to jsonl
+  }
   const primaryFile = fileFor(id);
   if (!primaryFile) return null;
   const primary = (await parseMessagesFile(primaryFile)) ?? [];
@@ -207,6 +215,13 @@ export async function readMessages(id: string): Promise<TranscriptMessage[] | nu
 
 /** Fast open path: last N messages without full-file + orphan merge when file is large. */
 export async function readMessagesPage(id: string, tail = TRANSCRIPT_OPEN_TAIL): Promise<TranscriptPage | null> {
+  try {
+    await ensureJsonlImported();
+    const page = await dbGetMessages(id, { tail });
+    if (page && page.messages.length > 0) return page;
+  } catch {
+    // fall through to jsonl
+  }
   const primaryFile = fileFor(id);
   if (!primaryFile || tail <= 0) return null;
   const capped = Math.max(1, Math.floor(tail));
@@ -272,6 +287,12 @@ function readStep(item: unknown): TranscriptStep[] {
 export async function appendMessages(id: string, messages: TranscriptMessage[]) {
   const file = fileFor(id);
   if (!file || messages.length === 0) return;
+  try {
+    const workspace = requireWorkspace();
+    await dbAppendMessages(id, workspace, messages);
+  } catch {
+    // DB optional during early boot / no workspace
+  }
   await mkdir(phoneTranscriptsDir(), { recursive: true });
   await appendFile(file, `${messages.map((message) => JSON.stringify(message)).join("\n")}\n`);
 }
@@ -280,6 +301,12 @@ export async function appendMessages(id: string, messages: TranscriptMessage[]) 
 export async function rewriteMessages(id: string, messages: TranscriptMessage[]) {
   const file = fileFor(id);
   if (!file) return;
+  try {
+    const workspace = requireWorkspace();
+    await dbReplaceMessages(id, workspace, messages);
+  } catch {
+    // DB optional
+  }
   await mkdir(phoneTranscriptsDir(), { recursive: true });
   const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
   const body =
@@ -300,6 +327,7 @@ export async function truncateMessages(id: string, keepCount: number) {
 export async function removeMessages(id: string) {
   const file = fileFor(id);
   if (!file) return;
+  await dbClearMessages(id).catch(() => undefined);
   await rm(file, { force: true });
 }
 

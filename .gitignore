@@ -4,6 +4,7 @@ out
 build
 coverage
 .env*
+!.env.example
 *.pem
 *.tsbuildinfo
 next-env.d.ts
@@ -16,3 +17,8 @@ _catalog_dump.json
 _group_models.py
 _inspect_models.py
 web/scripts/patch-*.py
+.cursor-mobile-uploads/
+.cursor/mobile-errors.jsonl
+.cursor/plans/
+cursormobile/
+
